@@ -1,0 +1,96 @@
+name: Bug report
+description: Crash, freeze, low FPS, graphical or audio problem
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Issues are public. **Do not post game files, dumps, keys, saves you want private, or links to them.**
+        Please search the existing issues first.
+  - type: dropdown
+    id: kind
+    attributes:
+      label: What kind of problem is it?
+      options:
+        - Crash (the game closes)
+        - Freeze (the game hangs)
+        - Low FPS or stutter
+        - Graphics
+        - Audio
+        - Controls
+        - Installer or launcher
+        - Mods or saves
+        - Other
+    validations:
+      required: true
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: What you saw and what you expected. Screenshots or a short video help.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can it be reproduced?
+      placeholder: |
+        1. Load a save in ...
+        2. Go to ...
+        3. ...
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Port version
+      placeholder: "1.0.1"
+    validations:
+      required: true
+  - type: input
+    id: distro
+    attributes:
+      label: Linux distribution and desktop
+      placeholder: CachyOS, KDE Plasma (Wayland)
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU and driver version
+      placeholder: RTX 3070, NVIDIA 620.73
+    validations:
+      required: true
+  - type: input
+    id: cpu
+    attributes:
+      label: CPU and RAM
+      placeholder: Ryzen 5 5600X, 32 GB
+  - type: input
+    id: gfx
+    attributes:
+      label: Resolution and upscaler
+      placeholder: 4K, DLSS
+  - type: input
+    id: mods
+    attributes:
+      label: Mods enabled
+      description: If you use mods, please try once without them.
+      placeholder: none
+  - type: textarea
+    id: log
+    attributes:
+      label: Log file
+      description: |
+        Drag `run/xcx_boot.log` from your install folder here (zip it if it is large). Copy it **before** starting the game again, because it may be overwritten.
+        Logs can contain your user name and folder paths. Check the file and remove anything private first.
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Before sending
+      options:
+        - label: I own the game and I am using my own dump.
+          required: true
+        - label: I searched the existing issues and removed private data from what I attached.
+          required: true
