@@ -24,7 +24,7 @@ import managers as MGR
 
 IS_XC2 = False
 
-APP_VERSION = "1.0.2"
+APP_VERSION = "1.0.3"
 GITHUB_REPO = "leitoga/XCX-PC-PORT"
 GITHUB_LATEST_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
@@ -1243,12 +1243,21 @@ UPDATER = Updater()
 # Only the mods named here are offered by the installer and the Mods tab. Each ships a make_mod.py with
 # build(romfs, mod_dir) and is_built(mod_dir); no game data ships with them.
 BUNDLED_MODS = {
-    "RopaDeLin": {
-        "title": {"en": "Lin's Outfits for everyone", "es": "Ropa de Lin para todas"},
+    "VersionUltraCensurada": {
+        "title": {"en": "Ultra Censored Version", "es": "Versión Ultra Censurada"},
         "desc": {
-            "en": "Every character wears Lin's version of the gear pieces that have one.",
-            "es": "Todas las chicas usan la versión de Lin de las prendas que la tienen.",
+            "en": "Every character wears the ultra-censored version of the gear pieces that have one.",
+            "es": "Todas las chicas usan la versión ultra censurada de las prendas que la tienen.",
         },
+        "conflicts": ["VersionSinCensura"],
+    },
+    "VersionSinCensura": {
+        "title": {"en": "Uncensored Version", "es": "Versión Sin Censura"},
+        "desc": {
+            "en": "Lin and everyone else use the uncensored version of those gear pieces again.",
+            "es": "Lin y el resto vuelven a usar la versión sin censura de esas prendas.",
+        },
+        "conflicts": ["VersionUltraCensurada"],
     },
 }
 _BUNDLED_LOCK = threading.Lock()
@@ -1311,6 +1320,9 @@ def install_bundled_mod(name, log=None):
             return {"ok": False, "error": str(e)}
         nxrt_ini = PORT_ROOT / "run" / "nxrt.ini"
         disabled = [x for x in MGR._read_disabled_mods(nxrt_ini) if x != name]
+        for other in BUNDLED_MODS.get(name, {}).get("conflicts", []):
+            if other not in disabled:
+                disabled.append(other)
         update_ini_keys(nxrt_ini, {"fs": {"mods": "mods"}, "mods": {"disabled": ",".join(disabled)}})
     if log:
         log(f"Mod {name}: {msg}")
@@ -1477,11 +1489,51 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             target.mkdir(parents=True, exist_ok=True)
             if os.name == "nt":
                 os.startfile(str(target))
-            else:
-                subprocess.Popen(["xdg-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return self._send_json({"ok": True})
+                return self._send_json({"ok": True, "path": str(target)})
+            env = dict(os.environ)
+            appdir_str = env.get("APPDIR", "")
+            for k in ("APPIMAGE", "APPDIR", "ARGV0", "OWD"):
+                env.pop(k, None)
+            if appdir_str and env.get("LD_LIBRARY_PATH"):
+                parts = [x for x in env["LD_LIBRARY_PATH"].split(":") if x and not x.startswith(appdir_str)]
+                if parts:
+                    env["LD_LIBRARY_PATH"] = ":".join(parts)
+                else:
+                    env.pop("LD_LIBRARY_PATH", None)
+            cmds = [
+                ["gio", "open", str(target)],
+                ["xdg-open", str(target)],
+                ["kioclient", "exec", str(target)],
+                ["dolphin", str(target)],
+                ["nautilus", str(target)],
+                ["thunar", str(target)],
+            ]
+            for cmd in cmds:
+                if shutil.which(cmd[0]):
+                    try:
+                        subprocess.Popen(
+                            cmd,
+                            env=env,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            start_new_session=True,
+                            close_fds=True,
+                        )
+                        return self._send_json({"ok": True, "path": str(target), "launcher": cmd[0]})
+                    except OSError:
+                        continue
+            return self._send_json({"ok": False, "error": f"No file manager found to open {target}"}, 500)
         if p == "/api/mods/toggle":
-            return self._send_json(MGR.toggle_mod(PORT_ROOT, body.get("name", ""), bool(body.get("enabled", True)), update_ini_keys))
+            name = body.get("name", "")
+            enabled = bool(body.get("enabled", True))
+            res = MGR.toggle_mod(PORT_ROOT, name, enabled, update_ini_keys)
+            if enabled:
+                for other in BUNDLED_MODS.get(name, {}).get("conflicts", []):
+                    MGR.toggle_mod(PORT_ROOT, other, False, update_ini_keys)
+                res = MGR.list_mods(PORT_ROOT)
+                res["bundled"] = bundled_mods_status()
+            return self._send_json(res)
         if p == "/api/mods/bundled":
             r = install_bundled_mod(str(body.get("name", "")))
             res = MGR.list_mods(PORT_ROOT)

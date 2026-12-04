@@ -39,7 +39,8 @@ const I18N = {
     dest_path: "Carpeta de instalación",
     browse: "Examinar",
     force_rebuild: "Forzar recompilación completa (ignorar caché)",
-    mod_lin_install: "Instalar mod: Ropa de Lin para todas",
+    mod_lin_install: "Instalar mod: Versión Ultra Censurada",
+    mod_normal_install: "Instalar mod: Versión Sin Censura",
     bundled_mods: "Mods incluidos (se generan desde tu juego)",
     bundled_install: "Instalar",
     bundled_rebuild: "Regenerar",
@@ -83,7 +84,8 @@ const I18N = {
       desc_source_path: ["Archivo .nup o carpeta", "Seleccioná tu copia dumpeada de Xenoblade Chronicles X: Definitive Edition (Switch 2 Edition Ver. 2.0.0)."],
       desc_dest_path: ["Carpeta de instalación", "Carpeta grabable donde se extraerá el dump, se compilará el binario nativo xcx_boot y se guardarán los shaders y partidas."],
       desc_force: ["Recompilación completa", "Por defecto el instalador reutiliza pasos ya completados en xcx-install.json. Activá esto para rehacer todo desde cero."],
-      desc_mod_lin: ["Ropa de Lin para todas", "Muchas prendas femeninas tienen una versión que solo usa Lin. Con esto, todas las chicas usan esa versión. El mod se genera desde tu propio dump al terminar la instalación; se puede desactivar o quitar en la pestaña Mods."],
+      desc_mod_lin: ["Versión Ultra Censurada", "Muchas prendas femeninas tienen una versión que solo usa Lin. Con esto, todas las chicas usan la versión ultra censurada. El mod se genera desde tu propio dump al terminar la instalación; se puede desactivar o quitar en la pestaña Mods."],
+      desc_mod_normal: ["Versión Sin Censura", "Lin y el resto vuelven a usar la versión sin censura de esas prendas. Se genera desde tu propio dump y es excluyente con la Versión Ultra Censurada."],
       desc_step_extract: ["Paso 1 · Extracción", "Extrae los módulos ejecutables (main, sdk, subsdk0, rtld) y el RomFS de 15.6 GB desde tu dump."],
       desc_step_lift: ["Paso 2 · Levantado ARM64", "Traduce los binarios de Switch 2 a C++ nativo e inyecta automáticamente el hook de personalización del avatar."],
       desc_step_compile: ["Paso 3 · Compilación y Enlace", "Compila en paralelo usando todos los núcleos de tu CPU y enlaza xcx_boot con el runtime Vulkan + NVIDIA NGX DLSS 4."],
@@ -145,7 +147,8 @@ const I18N = {
     dest_path: "Install folder",
     browse: "Browse",
     force_rebuild: "Force full rebuild (ignore cache)",
-    mod_lin_install: "Install mod: Lin's Outfits for everyone",
+    mod_lin_install: "Install mod: Ultra Censored Version",
+    mod_normal_install: "Install mod: Uncensored Version",
     bundled_mods: "Included mods (built from your game)",
     bundled_install: "Install",
     bundled_rebuild: "Rebuild",
@@ -189,7 +192,8 @@ const I18N = {
       desc_source_path: ["Dump file / folder", "Select your dumped copy of Xenoblade Chronicles X: Definitive Edition (Switch 2 Edition Ver. 2.0.0)."],
       desc_dest_path: ["Install folder", "Writable directory where the dump will be extracted, xcx_boot compiled, and shaders/saves stored."],
       desc_force: ["Force full rebuild", "By default completed steps in xcx-install.json are reused. Enable this to rebuild from scratch."],
-      desc_mod_lin: ["Lin's Outfits for everyone", "Many female gear pieces have a version only Lin wears. With this, every character wears that version. The mod is built from your own dump when the install finishes; disable or remove it in the Mods tab."],
+      desc_mod_lin: ["Ultra Censored Version", "Many female gear pieces have a version only Lin wears. With this, every character wears the ultra-censored version. The mod is built from your own dump when the install finishes; disable or remove it in the Mods tab."],
+      desc_mod_normal: ["Uncensored Version", "Lin and everyone else use the uncensored version of those gear pieces again. Built from your own dump; mutually exclusive with the Ultra Censored Version."],
       desc_step_extract: ["Step 1 · Extraction", "Extracts Switch 2 executables (main, sdk, subsdk0, rtld) and the 15.6 GB RomFS from your dump."],
       desc_step_lift: ["Step 2 · ARM64 Lifting", "Lifts Switch 2 binaries to native C++ and injects the live Avatar Bust Size hook."],
       desc_step_compile: ["Step 3 · Compile & Link", "Compiles lifted modules across all CPU threads and links xcx_boot with Vulkan + NVIDIA NGX DLSS 4."],
@@ -220,6 +224,7 @@ let activeTab = "install";
 let sourceMode = "nup";
 let forceRebuild = false;
 let installModLin = false;
+let installModNormal = false;
 let currentSettings = {};
 let settingsLoaded = false;
 
@@ -348,7 +353,22 @@ function wireToggle(id, onChange) {
   });
 }
 wireToggle("toggle-force", v => { forceRebuild = v; });
-wireToggle("toggle-mod-lin", v => { installModLin = v; });
+wireToggle("toggle-mod-lin", v => {
+  installModLin = v;
+  if (v) {
+    installModNormal = false;
+    const o = document.getElementById("toggle-mod-normal");
+    if (o) { o.classList.remove("on"); o.setAttribute("aria-pressed", "false"); }
+  }
+});
+wireToggle("toggle-mod-normal", v => {
+  installModNormal = v;
+  if (v) {
+    installModLin = false;
+    const o = document.getElementById("toggle-mod-lin");
+    if (o) { o.classList.remove("on"); o.setAttribute("aria-pressed", "false"); }
+  }
+});
 wireToggle("toggle-vsync", v => { currentSettings.vsync = v; });
 wireToggle("toggle-fps", v => { currentSettings.fps_show = v; });
 
@@ -427,7 +447,10 @@ document.getElementById("btn-primary").addEventListener("click", async () => {
     const dst = document.getElementById("input-dest").value.trim();
     const glang = document.getElementById("sel-glang-install").value;
     const upsc = document.getElementById("sel-upscaler-install").value;
-    const res = await api("/api/install", "POST", { source: src, mode: sourceMode, force: forceRebuild, dest: dst, game_language: glang, upscaler: upsc, extra_mods: installModLin ? ["RopaDeLin"] : [] });
+    const extraMods = [];
+    if (installModLin) extraMods.push("VersionUltraCensurada");
+    if (installModNormal) extraMods.push("VersionSinCensura");
+    const res = await api("/api/install", "POST", { source: src, mode: sourceMode, force: forceRebuild, dest: dst, game_language: glang, upscaler: upsc, extra_mods: extraMods });
     if (!res.ok) document.getElementById("ftr-tip").textContent = res.message || "Error";
   }
 });
@@ -763,7 +786,12 @@ document.getElementById("btn-mod-dir")?.addEventListener("click", async () => {
     loadMods();
   }
 });
-document.getElementById("btn-mod-open")?.addEventListener("click", () => api("/api/open_folder", "POST", { sub: "run/mods" }));
+document.getElementById("btn-mod-open")?.addEventListener("click", async () => {
+  const r = await api("/api/open_folder", "POST", { sub: "run/mods" });
+  document.getElementById("ftr-tip").textContent = r.ok
+    ? (r.path || "run/mods")
+    : (r.error || "Error");
+});
 document.getElementById("btn-mod-refresh")?.addEventListener("click", loadMods);
 
 document.getElementById("btn-save-backup")?.addEventListener("click", async () => {
@@ -781,7 +809,12 @@ document.getElementById("btn-save-import")?.addEventListener("click", async () =
     loadSaves();
   }
 });
-document.getElementById("btn-save-open")?.addEventListener("click", () => api("/api/open_folder", "POST", { sub: "run/save" }));
+document.getElementById("btn-save-open")?.addEventListener("click", async () => {
+  const r = await api("/api/open_folder", "POST", { sub: "run/save" });
+  document.getElementById("ftr-tip").textContent = r.ok
+    ? (r.path || "run/save")
+    : (r.error || "Error");
+});
 document.getElementById("btn-save-refresh")?.addEventListener("click", loadSaves);
 
 document.getElementById("btn-xc2-save-write")?.addEventListener("click", async () => {

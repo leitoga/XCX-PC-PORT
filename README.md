@@ -64,8 +64,7 @@ The full runtime source is in `runtime-src/`. NVIDIA's DLSS SDK is not included.
 Mods go in `run/mods/<name>/`. Besides plain `romfs/` file replacement, the runtime supports archive splices
 (`.ard/<archive>/<hex offset>.bin`), so a mod can change one record inside `sts.ard` without copying the archive.
 
-- [`mods/RopaDeLin`](mods/RopaDeLin): every character wears Lin's variant of the gear pieces that have one. The mod is
-  generated on your machine from your own game, so no game data is included.
+- [`mods/VersionSinCensura`](mods/VersionSinCensura) & [`mods/VersionUltraCensurada`](mods/VersionUltraCensurada): mutually exclusive gear-variant mods (uncensored version for Lin and everyone else, or ultra-censored version for all female characters). Both are generated on your machine from your own dump by the launcher, so no game data is included.
 
 ## Requirements
 

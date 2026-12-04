@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Lin's Outfits for everyone - builds the mod from YOUR OWN copy of Xenoblade Chronicles X: Definitive Edition.
+"""Uncensored Version (inverse of the Ultra Censored Version) - builds the mod from YOUR OWN copy of Xenoblade Chronicles X: Definitive Edition.
 
 Many female gear pieces have two models: the normal one, and a more covered "_us" variant that only Lin wears.
-This mod makes every character wear Lin's variant of those pieces.
+This mod does the inverse: it points those pieces back to the normal model, so Lin (and everyone) use the normal piece.
 
 No game data ships with this mod. The script reads one table from your dump, changes which model each of those pieces
 points to, and writes the result as a small splice the XCX-PC-PORT runtime lays over sts.ard at load time.
@@ -26,6 +26,7 @@ FILE_HASH = 0x4FEC95D41839AD42   # the sts.arh entry that holds it
 FILE_USIZE = 9968848             # its decompressed size in the supported game version
 STRING_COLS = range(4, 10)       # the six model columns
 LIN_COL = 8                      # the column Lin uses (5th of the six model columns)
+NORMAL_COL = 4                   # the column with the normal (non "_us") model
 ZSTD_LEVEL = 22
 
 
@@ -147,8 +148,9 @@ def patch_table(d: bytearray) -> int:
             s = t + so + lin_off
             if not bytes(d[s:d.index(b"\0", s)]).endswith(b"_us"):
                 continue
+            normal_off = struct.unpack_from("<I", d, p + pos[NORMAL_COL])[0]
             for c in STRING_COLS:
-                struct.pack_into("<I", d, p + pos[c], lin_off)
+                struct.pack_into("<I", d, p + pos[c], normal_off)
             changed += 1
         return changed
     raise ModError("The gear table was not found: unsupported game version.")
@@ -188,7 +190,7 @@ def build(romfs: Path, mod_dir: Path = HERE) -> str:
     shutil.rmtree(mod_dir / ".ard", ignore_errors=True)
     tmp.rename(mod_dir / ".ard")
     (mod_dir / "romfs").mkdir(exist_ok=True)
-    return f"{changed} gear pieces now use Lin's model for every character."
+    return f"{changed} gear pieces now use the NORMAL model (Lin included)."
 
 
 def is_built(mod_dir: Path = HERE) -> bool:

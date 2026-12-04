@@ -1,7 +1,7 @@
-# Lin's Outfits for everyone (XCX-PC-PORT mod)
+# Ultra Censored Version (XCX-PC-PORT mod)
 
 Many female gear pieces in Xenoblade Chronicles X: Definitive Edition have two models with the same name: the normal
-one, and a variant (`_us`) that only Lin wears. This mod makes **every character wear Lin's variant** of those
+one, and a variant (`_us`) that only Lin wears. This mod makes **every character wear the ultra-censored variant** of those
 121 pieces. Lin herself is unchanged.
 
 **No game files are included.** The mod is built on your machine from your own copy of the game.
