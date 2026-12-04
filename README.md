@@ -59,6 +59,14 @@ The full runtime source is in `runtime-src/`. NVIDIA's DLSS SDK is not included.
 2. Select **your own** `.nup` file or extracted dump folder, the install folder and the game language, then click **Install**.
 3. When the local build finishes, click **Play**.
 
+## Mods
+
+Mods go in `run/mods/<name>/`. Besides plain `romfs/` file replacement, the runtime supports archive splices
+(`.ard/<archive>/<hex offset>.bin`), so a mod can change one record inside `sts.ard` without copying the archive.
+
+- [`mods/RopaDeLin`](mods/RopaDeLin): every character wears Lin's variant of the gear pieces that have one. The mod is
+  generated on your machine from your own game, so no game data is included.
+
 ## Requirements
 
 - **OS:** Linux x86_64 with a **Vulkan 1.3+** capable GPU (NVIDIA RTX recommended for DLSS 4; AMD and Intel use FSR 3.1).
