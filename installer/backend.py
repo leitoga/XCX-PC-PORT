@@ -1500,14 +1500,18 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                     env["LD_LIBRARY_PATH"] = ":".join(parts)
                 else:
                     env.pop("LD_LIBRARY_PATH", None)
-            cmds = [
+            desktop = env.get("XDG_CURRENT_DESKTOP", "").upper()
+            cmds = []
+            if "KDE" in desktop and shutil.which("dolphin"):
+                cmds.append(["dolphin", "--new-window", str(target)])
+            cmds.extend([
                 ["gio", "open", str(target)],
                 ["xdg-open", str(target)],
                 ["kioclient", "exec", str(target)],
-                ["dolphin", str(target)],
+                ["dolphin", "--new-window", str(target)],
                 ["nautilus", str(target)],
                 ["thunar", str(target)],
-            ]
+            ])
             for cmd in cmds:
                 if shutil.which(cmd[0]):
                     try:
