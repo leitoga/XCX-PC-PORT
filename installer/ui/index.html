@@ -138,6 +138,11 @@
             <button class="toggle-switch" id="toggle-force" aria-pressed="false"><span class="knob"></span></button>
           </div>
 
+          <div class="opt-row" data-desc="desc_mod_lin">
+            <div class="opt-label" data-i18n="mod_lin_install">Install mod: Lin's Outfits for everyone</div>
+            <button class="toggle-switch" id="toggle-mod-lin" aria-pressed="false"><span class="knob"></span></button>
+          </div>
+
           <div class="sec-head" style="margin-top: 4px;">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
             <span data-i18n="sec_pipeline">Installation Pipeline (Resumable)</span>
@@ -217,6 +222,10 @@
             <button class="mini-pill" id="btn-mod-open" data-i18n="open_mods_dir">Open mods/</button>
             <button class="mini-pill" id="btn-mod-refresh" data-i18n="refresh">Refresh</button>
           </div>
+          <div class="sec-head hidden" id="bundled-mods-head">
+            <span data-i18n="bundled_mods">Included mods (built from your game)</span>
+          </div>
+          <div class="mgr-list" id="bundled-mods-list"></div>
           <div class="mgr-list" id="mods-list">
             <div class="mgr-empty" data-i18n="mods_empty">No mods installed yet.</div>
           </div>

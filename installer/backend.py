@@ -24,7 +24,7 @@ import managers as MGR
 
 IS_XC2 = False
 
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 GITHUB_REPO = "leitoga/XCX-PC-PORT"
 GITHUB_LATEST_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
@@ -759,7 +759,7 @@ class InstallJob:
             self.proc = None
         return rc
 
-    def start(self, source_path, source_mode, force_rebuild=False, dest_path="", game_language="auto", upscaler="auto"):
+    def start(self, source_path, source_mode, force_rebuild=False, dest_path="", game_language="auto", upscaler="auto", extra_mods=None):
         global PORT_ROOT
         with self.lock:
             if self.running:
@@ -775,6 +775,7 @@ class InstallJob:
             self.step = "extract"
             self.message = "Starting installation..."
             self.steps_state = {k: "pending" for k in self.steps_state}
+            self.extra_mods = [m for m in (extra_mods or []) if m in BUNDLED_MODS]
 
         t = threading.Thread(target=self._worker, args=(source_path, source_mode, force_rebuild, game_language, upscaler), daemon=True)
         t.start()
@@ -1015,6 +1016,13 @@ class InstallJob:
             if game_language:
                 update_ini_keys(PORT_ROOT / "run" / "controls.ini", {"tweaks": {"language": game_language}})
                 self.log(f"Configured game language: {game_language}")
+            for mod_name in getattr(self, "extra_mods", []):
+                try:
+                    r = install_bundled_mod(mod_name, self.log)
+                    if not r.get("ok"):
+                        self.log(f"Mod {mod_name} was not installed: {r.get('error')}")
+                except Exception as _mod_err:
+                    self.log(f"Mod {mod_name} was not installed: {_mod_err}")
             state["steps"]["prepare"] = {
                 "finished": now_iso(),
                 "seconds": round(time.time() - t0, 1),
@@ -1231,6 +1239,84 @@ class Updater:
 UPDATER = Updater()
 
 
+# ---- Bundled mods generated from the user's own dump ----------------------------------------------------------
+# Only the mods named here are offered by the installer and the Mods tab. Each ships a make_mod.py with
+# build(romfs, mod_dir) and is_built(mod_dir); no game data ships with them.
+BUNDLED_MODS = {
+    "RopaDeLin": {
+        "title": {"en": "Lin's Outfits for everyone", "es": "Ropa de Lin para todas"},
+        "desc": {
+            "en": "Every character wears Lin's version of the gear pieces that have one.",
+            "es": "Todas las chicas usan la versión de Lin de las prendas que la tienen.",
+        },
+    },
+}
+_BUNDLED_LOCK = threading.Lock()
+
+
+def _bundled_mod_script(name):
+    for base in (BUNDLE_ROOT / "mods" / name, PORT_ROOT / "run" / "mods" / name):
+        f = base / "make_mod.py"
+        if f.is_file():
+            return f
+    return None
+
+
+def _load_mod_module(script):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(f"bundled_mod_{script.parent.name}", script)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def bundled_mods_status():
+    out = []
+    for name, meta in BUNDLED_MODS.items():
+        script = _bundled_mod_script(name)
+        dst = PORT_ROOT / "run" / "mods" / name
+        built = False
+        if script and dst.is_dir():
+            try:
+                built = bool(_load_mod_module(script).is_built(dst))
+            except Exception:
+                built = False
+        out.append({"name": name, "title": meta["title"], "desc": meta["desc"], "available": bool(script),
+                    "installed": dst.is_dir(), "built": built})
+    return out
+
+
+def install_bundled_mod(name, log=None):
+    """Copies a bundled mod into run/mods, builds it from this install's romfs and enables it."""
+    if name not in BUNDLED_MODS:
+        return {"ok": False, "error": "Unknown mod."}
+    script = _bundled_mod_script(name)
+    if not script:
+        return {"ok": False, "error": "This mod is not included in this build."}
+    romfs = PORT_ROOT / "dump" / "romfs"
+    if not (romfs / "sts.arh").is_file():
+        return {"ok": False, "error": "Install the game first (dump/romfs not found)."}
+    with _BUNDLED_LOCK:
+        dst = PORT_ROOT / "run" / "mods" / name
+        dst.mkdir(parents=True, exist_ok=True)
+        for f in ("make_mod.py", "README.md"):
+            src = script.parent / f
+            if src.is_file() and src.resolve() != (dst / f).resolve():
+                shutil.copy2(src, dst / f)
+        try:
+            msg = _load_mod_module(dst / "make_mod.py").build(romfs, dst)
+        except Exception as e:
+            if log:
+                log(f"Mod {name}: {e}")
+            return {"ok": False, "error": str(e)}
+        nxrt_ini = PORT_ROOT / "run" / "nxrt.ini"
+        disabled = [x for x in MGR._read_disabled_mods(nxrt_ini) if x != name]
+        update_ini_keys(nxrt_ini, {"fs": {"mods": "mods"}, "mods": {"disabled": ",".join(disabled)}})
+    if log:
+        log(f"Mod {name}: {msg}")
+    return {"ok": True, "message": msg}
+
+
 def install_shortcut_icon(fallback):
     """Install a named icon so the desktop never shows a cached old logo. Returns the Icon= value."""
     name = "xcx-switch2"
@@ -1332,7 +1418,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if p == "/api/settings":
             return self._send_json(get_quick_settings())
         if p == "/api/mods":
-            return self._send_json(MGR.list_mods(PORT_ROOT))
+            res = MGR.list_mods(PORT_ROOT)
+            res["bundled"] = bundled_mods_status()
+            return self._send_json(res)
         if p == "/api/saves":
             return self._send_json(MGR.list_saves(PORT_ROOT, IS_XC2))
         if p == "/api/saves/xc2/read":
@@ -1361,6 +1449,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
                 body.get("dest", ""),
                 body.get("game_language", "auto"),
                 body.get("upscaler", "auto"),
+                body.get("extra_mods") or [],
             )
             return self._send_json({"ok": ok, "message": msg})
         if p == "/api/cancel":
@@ -1393,6 +1482,12 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             return self._send_json({"ok": True})
         if p == "/api/mods/toggle":
             return self._send_json(MGR.toggle_mod(PORT_ROOT, body.get("name", ""), bool(body.get("enabled", True)), update_ini_keys))
+        if p == "/api/mods/bundled":
+            r = install_bundled_mod(str(body.get("name", "")))
+            res = MGR.list_mods(PORT_ROOT)
+            res["bundled"] = bundled_mods_status()
+            res.update({"ok": r.get("ok", False), "message": r.get("message", ""), "error": r.get("error", "")})
+            return self._send_json(res)
         if p == "/api/mods/import":
             return self._send_json(MGR.import_mod(PORT_ROOT, body.get("path", ""), update_ini_keys))
         if p == "/api/mods/delete":

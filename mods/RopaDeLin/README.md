@@ -9,10 +9,15 @@ one, and a variant (`_us`) that only Lin wears. This mod makes **every character
 ## Requirements
 
 - XCX-PC-PORT with archive splice support (`.ard/<archive>/<offset>.bin`), included from this version on.
-- Python 3.14+ (or older Python with `pip install pyzstd`, or the `zstd` command installed).
+- zstd: Python 3.14+, or `pyzstd`, or the system `libzstd` (installed on every desktop distro), or the `zstd` command.
 - The game version supported by the port (Switch 2 Edition 2.0.0 dump).
 
 ## Install
+
+**From the launcher (easiest):** tick **Install mod: Lin's Outfits for everyone** before installing, or open the
+**Mods** tab and click **Install** under *Included mods*. The launcher builds it from your dump and enables it.
+
+**By hand:**
 
 1. Copy this `RopaDeLin` folder into the port's `run/mods/` folder.
 2. Run it once:
