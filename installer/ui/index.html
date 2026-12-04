@@ -1,0 +1,476 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Xenoblade Chronicles X — Switch 2 Edition Installer</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Header bar (identical to in-game ESC menu: clean text on left, 3 pill buttons on right) -->
+    <header class="hdr">
+      <div class="hdr-title">
+        <h1>Xenoblade Chronicles X</h1>
+        <div class="hdr-sub" data-i18n="subtitle">Switch 2 Edition · Linux Installer &amp; Launcher</div>
+      </div>
+      <div class="hdr-actions">
+        <button class="pill-btn" id="btn-check-upd" title="Check GitHub for updates">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>
+          <span id="upd-btn-label" data-i18n="check_upd">Updates</span>
+        </button>
+        <button class="pill-btn" id="btn-folder" title="Open port folder">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7z"/></svg>
+          <span data-i18n="open_folder">Folder</span>
+        </button>
+        <button class="pill-btn" id="btn-lang" title="Switch language">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"/></svg>
+          <span id="lang-label">ES</span>
+        </button>
+        <button class="pill-btn pill-danger" id="btn-close" title="Close installer">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6L6 18"/></svg>
+          <span data-i18n="close">Close</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- GitHub Auto-Update Banner (hidden unless a newer release is found or downloading) -->
+    <div class="upd-banner" id="upd-banner" style="display:none;">
+      <div class="upd-text">
+        <span class="upd-dot"></span>
+        <span id="upd-banner-msg">New version available!</span>
+      </div>
+      <button class="mini-pill" id="btn-apply-upd" data-i18n="update_now">Update Now</button>
+    </div>
+
+    <!-- Full-width glass pill tab bar (identical to in-game ESC menu) -->
+    <nav class="tab-bar" role="tablist">
+      <button class="tab-pill active" data-tab="install">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+        <span data-i18n="tab_install">Install</span>
+      </button>
+      <button class="tab-pill" data-tab="play">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><polygon points="6,4 20,12 6,20"/></svg>
+        <span data-i18n="tab_play">Play &amp; Launch</span>
+      </button>
+      <button class="tab-pill" data-tab="mods">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M12 2l8 4.5v11L12 22l-8-4.5v-11L12 2z"/><path d="M12 22V12m0 0l8-4.5M12 12L4 7.5"/></svg>
+        <span data-i18n="tab_mods">Mods</span>
+      </button>
+      <button class="tab-pill" data-tab="saves">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>
+        <span data-i18n="tab_saves">Saves</span>
+      </button>
+      <button class="tab-pill" data-tab="settings">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M12 16v4M8 20h8"/></svg>
+        <span data-i18n="tab_settings">Quick Settings</span>
+      </button>
+    </nav>
+
+    <!-- Main two-column glassmorphic body -->
+    <main class="body-grid">
+      <!-- Left Glass Panel -->
+      <section class="glass-card left-pane" id="left-pane">
+        <!-- TAB 1: INSTALL -->
+        <div class="tab-view active" id="view-install">
+          <div class="sec-head">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 3v12m0 0l-4-4m4 4l4-4M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>
+            <span data-i18n="sec_source">Game Dump Source (Your Legal Copy)</span>
+          </div>
+
+          <div class="opt-row featured" data-desc="desc_source_mode">
+            <div class="opt-label" data-i18n="source_type">Dump format</div>
+            <div class="seg-group">
+              <button class="seg-btn active" id="mode-nup">.nup (Switch 2)</button>
+              <button class="seg-btn" id="mode-dir" data-i18n="mode_dir">Extracted Folder</button>
+            </div>
+          </div>
+
+          <div class="opt-row" data-desc="desc_source_path">
+            <div class="opt-label" data-i18n="source_path">Dump file / folder</div>
+            <div class="path-box">
+              <input type="text" id="input-source" placeholder="/path/to/xcx-switch2.nup" />
+              <button class="mini-pill" id="btn-browse" data-i18n="browse">Browse</button>
+            </div>
+          </div>
+
+          <div class="opt-row" data-desc="desc_dest_path">
+            <div class="opt-label" data-i18n="dest_path">Install folder</div>
+            <div class="path-box">
+              <input type="text" id="input-dest" placeholder="~/Games/XenobladeX-Switch2-Port" />
+              <button class="mini-pill" id="btn-browse-dest" data-i18n="browse">Browse</button>
+            </div>
+          </div>
+
+          <div class="opt-row" data-desc="desc_game_lang">
+            <div class="opt-label" data-i18n="game_lang">Game Language</div>
+            <select class="pill-select" id="sel-glang-install">
+              <option value="auto">Auto (System)</option>
+              <option value="Spanish">Español (España)</option>
+              <option value="LatinAmericanSpanish">Español (Latinoamérica)</option>
+              <option value="AmericanEnglish">English (US)</option>
+              <option value="BritishEnglish">English (UK)</option>
+              <option value="Japanese">日本語 (Japanese)</option>
+              <option value="French">Français</option>
+              <option value="German">Deutsch</option>
+              <option value="Italian">Italiano</option>
+              <option value="Korean">한국어</option>
+              <option value="SimplifiedChinese">简体中文</option>
+              <option value="TraditionalChinese">繁體中文</option>
+            </select>
+          </div>
+
+          <div class="opt-row" data-desc="desc_upscaler">
+            <div class="opt-label" data-i18n="upscaler_lbl">Upscaler (NVIDIA / AMD / Intel)</div>
+            <select class="pill-select" id="sel-upscaler-install">
+              <option value="auto">Auto (DLSS 4 RTX / FSR 3.1 AMD)</option>
+              <option value="dlss">NVIDIA NGX DLSS 4 (RTX)</option>
+              <option value="fsr3">AMD FidelityFX FSR 3.1 (Vulkan)</option>
+              <option value="taau">TAAU (Built-in Temporal)</option>
+              <option value="fsr1">AMD FSR 1 (Spatial)</option>
+              <option value="nis">NVIDIA NIS (Spatial)</option>
+              <option value="bilinear">Off / Native (Bilinear)</option>
+            </select>
+          </div>
+
+          <div class="opt-row" data-desc="desc_force">
+            <div class="opt-label" data-i18n="force_rebuild">Force full rebuild (ignore cache)</div>
+            <button class="toggle-switch" id="toggle-force" aria-pressed="false"><span class="knob"></span></button>
+          </div>
+
+          <div class="sec-head" style="margin-top: 4px;">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            <span data-i18n="sec_pipeline">Installation Pipeline (Resumable)</span>
+          </div>
+
+          <div class="pipeline-list">
+            <div class="pipe-step" id="step-extract" data-desc="desc_step_extract">
+              <span class="pipe-dot"></span>
+              <span class="pipe-name" data-i18n="step_extract">1. Extract Dump (ExeFS + RomFS)</span>
+              <span class="pipe-state" id="st-extract">Pending</span>
+            </div>
+            <div class="pipe-step" id="step-lift" data-desc="desc_step_lift">
+              <span class="pipe-dot"></span>
+              <span class="pipe-name" data-i18n="step_lift">2. Lift ARM64 Binaries &amp; Apply Port Hooks</span>
+              <span class="pipe-state" id="st-lift">Pending</span>
+            </div>
+            <div class="pipe-step" id="step-compile" data-desc="desc_step_compile">
+              <span class="pipe-dot"></span>
+              <span class="pipe-name" data-i18n="step_compile">3. Compile C++ &amp; Link Native DLSS 4 &amp; FSR 3.1 Runtime</span>
+              <span class="pipe-state" id="st-compile">Pending</span>
+            </div>
+            <div class="pipe-step" id="step-prepare" data-desc="desc_step_prepare">
+              <span class="pipe-dot"></span>
+              <span class="pipe-name" data-i18n="step_prepare">4. Prepare Shaders (9,351 SPIR-V) &amp; Assets</span>
+              <span class="pipe-state" id="st-prepare">Pending</span>
+            </div>
+          </div>
+
+          <div class="progress-wrap">
+            <div class="progress-meta">
+              <span id="job-msg" data-i18n="ready">Ready to install or verify port.</span>
+              <span id="job-pct">0%</span>
+            </div>
+            <div class="progress-track"><div class="progress-fill" id="job-bar" style="width: 0%"></div></div>
+          </div>
+
+          <pre class="log-box" id="log-box"></pre>
+        </div>
+
+        <!-- TAB 2: PLAY & LAUNCH -->
+        <div class="tab-view" id="view-play">
+          <div class="sec-head">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="6,4 20,12 6,20"/></svg>
+            <span data-i18n="sec_launch">Ready to Play — Native Linux Port</span>
+          </div>
+
+          <div class="opt-row featured" data-desc="desc_launch_status">
+            <div class="opt-label" data-i18n="install_state">Installation Status</div>
+            <div class="opt-val accent" id="play-status-val">Checking...</div>
+          </div>
+
+          <div class="opt-row" data-desc="desc_shaders">
+            <div class="opt-label" data-i18n="shader_cache">Pre-validated SPIR-V Shader Cache</div>
+            <div class="opt-val" id="play-shader-val">—</div>
+          </div>
+
+          <div class="opt-row" data-desc="desc_shortcut">
+            <div class="opt-label" data-i18n="desktop_shortcut">Application Menu Shortcut (.desktop)</div>
+            <button class="mini-pill" id="btn-shortcut" data-i18n="create_shortcut">Create Shortcut</button>
+          </div>
+
+          <div class="opt-row" data-desc="desc_controls_tip">
+            <div class="opt-label" data-i18n="in_game_menu">In-Game Port Settings Menu</div>
+            <div class="opt-val accent">ESC / Minus + Plus</div>
+          </div>
+        </div>
+
+        <!-- TAB: MODS MANAGER -->
+        <div class="tab-view" id="view-mods">
+          <div class="sec-head">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 2l8 4.5v11L12 22l-8-4.5v-11L12 2z"/></svg>
+            <span data-i18n="sec_mods">Mod Manager (run/mods)</span>
+          </div>
+          <div class="mgr-toolbar">
+            <button class="mini-pill" id="btn-mod-zip" data-i18n="import_mod_zip">Import .zip</button>
+            <button class="mini-pill" id="btn-mod-dir" data-i18n="import_mod_dir">Import Folder</button>
+            <button class="mini-pill" id="btn-mod-open" data-i18n="open_mods_dir">Open mods/</button>
+            <button class="mini-pill" id="btn-mod-refresh" data-i18n="refresh">Refresh</button>
+          </div>
+          <div class="mgr-list" id="mods-list">
+            <div class="mgr-empty" data-i18n="mods_empty">No mods installed yet.</div>
+          </div>
+        </div>
+
+        <!-- TAB: SAVE MANAGER (+ XC2 SAVE EDITOR) -->
+        <div class="tab-view" id="view-saves">
+          <div class="sec-head">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/></svg>
+            <span data-i18n="sec_saves">Save Manager &amp; Backups</span>
+          </div>
+          <div class="opt-row featured">
+            <div class="opt-label" data-i18n="active_save">Active Save</div>
+            <div class="opt-val accent" id="save-active-info">—</div>
+          </div>
+          <div class="mgr-toolbar">
+            <button class="mini-pill" id="btn-save-backup" data-i18n="create_backup">Create Backup</button>
+            <button class="mini-pill" id="btn-save-import" data-i18n="import_save">Import Save</button>
+            <button class="mini-pill" id="btn-save-open" data-i18n="open_save_dir">Open save/</button>
+            <button class="mini-pill" id="btn-save-refresh" data-i18n="refresh">Refresh</button>
+          </div>
+
+          <div id="xc2-save-editor" style="display:none;">
+            <div class="sec-head" style="margin-top: 12px;">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>
+              <span data-i18n="sec_xc2_editor">XC2 Save Editor (bf2savefile.sav)</span>
+            </div>
+            <div class="opt-row featured editor-card" id="xc2-editor-body">
+              <div class="editor-grid">
+                <label class="ed-field">
+                  <span data-i18n="ed_money">Gold (Money)</span>
+                  <input type="number" class="num-input" id="ed-money" min="0" max="99999999" value="0" />
+                </label>
+                <label class="ed-field">
+                  <span data-i18n="ed_common">Common Cores</span>
+                  <input type="number" class="num-input" id="ed-common" min="0" max="99" value="0" />
+                </label>
+                <label class="ed-field">
+                  <span data-i18n="ed_rare">Rare Cores</span>
+                  <input type="number" class="num-input" id="ed-rare" min="0" max="99" value="0" />
+                </label>
+                <label class="ed-field">
+                  <span data-i18n="ed_legendary">Legendary Cores</span>
+                  <input type="number" class="num-input" id="ed-legendary" min="0" max="99" value="0" />
+                </label>
+                <label class="ed-field">
+                  <span data-i18n="ed_overdrive">Overdrive Protocols</span>
+                  <input type="number" class="num-input" id="ed-overdrive" min="0" max="99" value="0" />
+                </label>
+              </div>
+              <div class="editor-actions">
+                <span class="mgr-meta" id="xc2-editor-status"></span>
+                <button class="mini-pill" id="btn-xc2-save-write" data-i18n="save_edits">Save Changes</button>
+              </div>
+            </div>
+          </div>
+
+          <div class="sec-head" style="margin-top: 12px;">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="1 4 1 10 7 10"/><path d="M3.51 15a9 9 0 1 0 2.13-9.36L1 10"/></svg>
+            <span data-i18n="sec_backups">Backups (.zip)</span>
+          </div>
+          <div class="mgr-list" id="saves-backup-list">
+            <div class="mgr-empty" data-i18n="backups_empty">No backups created yet.</div>
+          </div>
+        </div>
+
+        <!-- TAB 3: QUICK SETTINGS (identical cards, featured Avatar Bust Size, pill toggles) -->
+        <div class="tab-view" id="view-settings">
+          <div class="sec-head">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
+            <span data-i18n="sec_avatar">Character Customization (Bust &amp; Glutes)</span>
+          </div>
+
+          <div class="opt-row featured slider-grid">
+            <div class="slider-cell" data-desc="desc_bust">
+              <div class="row-top">
+                <div class="opt-label" data-i18n="avatar_bust">Avatar Bust Size</div>
+                <div class="opt-val accent" id="val-bust">100% (Default)</div>
+              </div>
+              <input type="range" id="rng-bust" min="70" max="140" step="5" value="100" />
+            </div>
+
+            <div class="slider-cell" data-desc="desc_party_bust">
+              <div class="row-top">
+                <div class="opt-label" data-i18n="party_bust">Party Female Bust</div>
+                <div class="opt-val accent" id="val-party-bust">100% (Default)</div>
+              </div>
+              <input type="range" id="rng-party-bust" min="70" max="140" step="5" value="100" />
+            </div>
+
+            <div class="slider-cell" data-desc="desc_glutes">
+              <div class="row-top">
+                <div class="opt-label" data-i18n="avatar_glutes">Avatar Glutes Size</div>
+                <div class="opt-val accent" id="val-glutes">100% (Default)</div>
+              </div>
+              <input type="range" id="rng-glutes" min="85" max="135" step="5" value="100" />
+            </div>
+
+            <div class="slider-cell" data-desc="desc_party_glutes">
+              <div class="row-top">
+                <div class="opt-label" data-i18n="party_glutes">Party Female Glutes</div>
+                <div class="opt-val accent" id="val-party-glutes">100% (Default)</div>
+              </div>
+              <input type="range" id="rng-party-glutes" min="85" max="135" step="5" value="100" />
+            </div>
+          </div>
+
+          <div class="sec-head" style="margin-top: 4px;">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M12 16v4M8 20h8"/></svg>
+            <span data-i18n="sec_display">Display, DLSS 4 &amp; FSR 3.1</span>
+          </div>
+
+          <div class="opt-row" data-desc="desc_game_lang">
+            <div class="opt-label" data-i18n="game_lang">Game Language</div>
+            <select class="pill-select" id="sel-glang">
+              <option value="auto">Auto (System)</option>
+              <option value="Spanish">Español (España)</option>
+              <option value="LatinAmericanSpanish">Español (Latinoamérica)</option>
+              <option value="AmericanEnglish">English (US)</option>
+              <option value="BritishEnglish">English (UK)</option>
+              <option value="Japanese">日本語 (Japanese)</option>
+              <option value="French">Français</option>
+              <option value="German">Deutsch</option>
+              <option value="Italian">Italiano</option>
+              <option value="Korean">한국어</option>
+              <option value="SimplifiedChinese">简体中文</option>
+              <option value="TraditionalChinese">繁體中文</option>
+            </select>
+          </div>
+
+          <div class="opt-row" data-desc="desc_res">
+            <div class="opt-label" data-i18n="out_res">Output Resolution</div>
+            <select class="pill-select" id="sel-res">
+              <option value="2160">3840 × 2160 (4K)</option>
+              <option value="1440">2560 × 1440 (1440p)</option>
+              <option value="1080">1920 × 1080 (1080p)</option>
+            </select>
+          </div>
+
+          <div class="opt-row" data-desc="desc_upscaler">
+            <div class="opt-label" data-i18n="upscaler_lbl">Upscaler (NVIDIA / AMD / Intel)</div>
+            <select class="pill-select" id="sel-upscaler">
+              <option value="auto">Auto (DLSS 4 RTX / FSR 3.1 AMD)</option>
+              <option value="dlss">NVIDIA NGX DLSS 4 (RTX)</option>
+              <option value="fsr3">AMD FidelityFX FSR 3.1 (Vulkan)</option>
+              <option value="taau">TAAU (Built-in Temporal)</option>
+              <option value="fsr1">AMD FSR 1 (Spatial)</option>
+              <option value="nis">NVIDIA NIS (Spatial)</option>
+              <option value="bilinear">Off / Native (Bilinear)</option>
+            </select>
+          </div>
+
+          <div class="opt-row" data-desc="desc_dlss">
+            <div class="opt-label" data-i18n="dlss_quality">Upscaling Quality (DLSS / FSR)</div>
+            <select class="pill-select" id="sel-dlss">
+              <option value="native">Native (100% AA)</option>
+              <option value="quality">Quality (67%)</option>
+              <option value="balanced">Balanced (58%)</option>
+              <option value="performance">Performance (50%)</option>
+            </select>
+          </div>
+
+          <div class="opt-row" id="row-dlss-preset" data-desc="desc_dlss_preset">
+            <div class="opt-label" data-i18n="dlss_preset_lbl">DLSS 4 Model Preset</div>
+            <select class="pill-select" id="sel-dlss-preset">
+              <option value="M">Preset M (Transformer, Recommended)</option>
+              <option value="K">Preset K (Transformer Alt)</option>
+              <option value="J">Preset J (Balanced)</option>
+              <option value="default">Driver Default</option>
+            </select>
+          </div>
+
+          <div class="opt-row slider-row" id="row-sharpness" data-desc="desc_sharpness">
+            <div class="row-top">
+              <div class="opt-label" data-i18n="sharpness_lbl">RCAS Sharpness (FSR / Spatial)</div>
+              <div class="opt-val accent" id="val-sharpness">25%</div>
+            </div>
+            <input type="range" id="rng-sharpness" min="0" max="100" step="5" value="25" />
+          </div>
+
+          <div class="opt-row" data-desc="desc_wmode">
+            <div class="opt-label" data-i18n="win_mode">Window Mode</div>
+            <select class="pill-select" id="sel-wmode">
+              <option value="borderless">Borderless</option>
+              <option value="exclusive">Exclusive Fullscreen</option>
+              <option value="windowed">Windowed</option>
+            </select>
+          </div>
+
+          <div class="opt-row" data-desc="desc_vsync">
+            <div class="opt-label">VSync</div>
+            <button class="toggle-switch on" id="toggle-vsync" aria-pressed="true"><span class="knob"></span></button>
+          </div>
+
+          <div class="opt-row" data-desc="desc_fps">
+            <div class="opt-label" data-i18n="show_fps">Show FPS Counter</div>
+            <button class="toggle-switch on" id="toggle-fps" aria-pressed="true"><span class="knob"></span></button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Column: 2 Stacked Glass Cards (exact uniform 20px padding + fixed logo) -->
+      <aside class="right-col">
+        <div class="glass-card desc-card">
+          <div class="logo-wrap">
+            <img src="assets/logo_wide.png" alt="Xenoblade Chronicles X" class="brand-emblem" />
+          </div>
+          <div class="desc-title" id="desc-title">Xenoblade Chronicles X</div>
+          <div class="desc-badge" id="desc-badge">
+            <span class="badge-dot"></span>
+            <span id="desc-badge-text">Native Linux · 4K 60 FPS · DLSS 4 &amp; FSR 3.1</span>
+          </div>
+          <p class="desc-body" id="desc-body">
+            Select your legal Xenoblade Chronicles X: Definitive Edition (Switch 2 Edition) dump to automatically extract, lift, compile, and configure the native Linux port.
+          </p>
+        </div>
+
+        <div class="glass-card status-card">
+          <div class="status-head">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="2 12 6 12 9 4 15 20 18 12 22 12"/></svg>
+            <span data-i18n="live_status">System &amp; Port Status</span>
+          </div>
+          <div class="status-sep"></div>
+          <div class="status-lines">
+            <div><span class="k">GPU:</span> <span id="sys-gpu">—</span></div>
+            <div><span class="k">CPU / RAM:</span> <span id="sys-cpu">—</span></div>
+            <div><span class="k">Dump:</span> <span id="sys-dump">—</span></div>
+            <div><span class="k">Binary:</span> <span id="sys-bin">—</span></div>
+            <div><span class="k">Shaders:</span> <span id="sys-spv">—</span></div>
+          </div>
+        </div>
+      </aside>
+    </main>
+
+    <!-- Footer pill action bar (identical to in-game ESC menu) -->
+    <footer class="ftr">
+      <div class="ftr-btns">
+        <button class="pill-btn pill-primary" id="btn-primary">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><polyline points="20 6 9 17 4 12"/></svg>
+          <span id="btn-primary-label" data-i18n="btn_install">Install Port</span>
+        </button>
+        <button class="pill-btn" id="btn-secondary">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="6,4 20,12 6,20"/></svg>
+          <span id="btn-secondary-label" data-i18n="btn_launch">Launch Game</span>
+        </button>
+        <button class="pill-btn" id="btn-cancel" style="display:none;">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 6l12 12M18 6L6 18"/></svg>
+          <span data-i18n="cancel">Cancel</span>
+        </button>
+      </div>
+      <div class="ftr-tip" id="ftr-tip" data-i18n="tip">Tip: Completed steps are cached in xcx-install.json for instant resume</div>
+    </footer>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

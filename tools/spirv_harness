@@ -1,0 +1,48 @@
+#!/usr/bin/env python3
+"""Envoltorio para correr spirv_harness.exe (.NET 10 Windows) bajo Wine en Linux.
+
+Convierte argumentos de rutas Unix a rutas Z:\\... de Wine y evita anular mscoree.dll
+(anular mscoree rompe la carga de System.Runtime.dll en Wine 11.22).
+"""
+import os
+import subprocess
+import sys
+
+HARNESS_EXE = os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "third_party", "tools", "spirv_harness", "spirv_harness.exe"
+)
+WINE_BIN = "/usr/bin/wine"
+WINE_PREFIX = os.path.expanduser("~/xeno2switch2/xcx-port/build/wine-test-pfx")
+
+
+def to_win_path(arg: str) -> str:
+    if arg.startswith(("Z:\\", "z:\\", "C:\\", "c:\\")):
+        return arg
+    abs_p = os.path.abspath(arg)
+    return "Z:" + abs_p.replace("/", "\\")
+
+
+def main() -> int:
+    path_flags = {"--batch", "--out", "--spirv-val", "--glslc", "--reflect", "-o"}
+    args = []
+    it = iter(sys.argv[1:])
+    for a in it:
+        args.append(a)
+        if a in path_flags:
+            try:
+                val = next(it)
+            except StopIteration:
+                break
+            args.append(to_win_path(val))
+    env = os.environ.copy()
+    env.pop("DISPLAY", None)
+    env.pop("WAYLAND_DISPLAY", None)
+    env["WINEPREFIX"] = WINE_PREFIX
+    env["WINEDEBUG"] = "-all"
+    env["WINEDLLOVERRIDES"] = "winemenubuilder.exe=d;winedbg.exe=d"
+    os.makedirs(WINE_PREFIX, exist_ok=True)
+    return subprocess.call([WINE_BIN, HARNESS_EXE] + args, env=env)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

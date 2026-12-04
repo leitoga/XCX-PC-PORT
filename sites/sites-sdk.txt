@@ -1,0 +1,3 @@
+# sdk de XCX 2.0.0
+entryhook 7500150244   # ThreadManagerImplByHorizon ctor
+entryhook 750014e040   # VammManager::AllocateAddressRegion

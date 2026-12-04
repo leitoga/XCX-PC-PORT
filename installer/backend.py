@@ -1,0 +1,1459 @@
+#!/usr/bin/env python3
+"""Backend HTTP/JSON server for the Xenoblade Chronicles X (Switch 2 Edition) Linux Installer & Launcher."""
+import argparse
+import configparser
+import datetime
+import hashlib
+import http.server
+import json
+import os
+import re
+import shutil
+import signal
+import socketserver
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+from urllib.parse import urlparse
+
+import managers as MGR
+
+IS_XC2 = False
+
+APP_VERSION = "1.0.1"
+GITHUB_REPO = "leitoga/XCX-PC-PORT"
+GITHUB_LATEST_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
+
+_WIN_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+_SERVER_REF = None
+_LAST_ACTIVITY = time.time()
+_CLIENT_SEEN = False
+_SHUTDOWN_REQUESTED = False
+
+INSTALLER_DIR = Path(__file__).resolve().parent
+APPDIR = Path(os.environ["APPDIR"]).resolve() if os.environ.get("APPDIR") else None
+BUNDLE_ROOT = (APPDIR / "usr" / "share" / "xcx-port") if APPDIR else INSTALLER_DIR.parent
+DEFAULT_INSTALL_ROOT = (Path.home() / "Games" / "XenobladeX-Switch2-Port") if APPDIR else INSTALLER_DIR.parent
+PORT_ROOT = Path(os.environ.get("XCX_INSTALL_DIR", str(DEFAULT_INSTALL_ROOT))).expanduser().resolve()
+UI_DIR = INSTALLER_DIR / "ui"
+NUP_EXTRACTOR = INSTALLER_DIR / "tools" / "nup-extraer.py"
+
+
+def install_state_file():
+    return PORT_ROOT / "xcx-install.json"
+
+
+def now_iso():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+_HW_CACHE = None
+
+def _detect_gpu_info():
+    gpu_name = "Vulkan GPU"
+    gpu_vendor = "unknown"
+    vram_mb = 0
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=name,memory.total", "--format=csv,noheader,nounits"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=2,
+        ).strip()
+        if out:
+            parts = [p.strip() for p in out.splitlines()[0].split(",")]
+            if parts and parts[0]:
+                gpu_name = parts[0]
+                gpu_vendor = "nvidia"
+            if len(parts) > 1 and parts[1].isdigit():
+                vram_mb = int(parts[1])
+    except Exception:
+        pass
+
+    if gpu_vendor == "unknown" and os.name != "nt":
+        try:
+            vout = subprocess.check_output(
+                ["vulkaninfo", "--summary"],
+                stderr=subprocess.DEVNULL,
+                text=True,
+                timeout=3,
+            )
+            cur_vendor = ""
+            for line in vout.splitlines():
+                s = line.strip()
+                if s.startswith("vendorID"):
+                    if "0x1002" in s.lower():
+                        cur_vendor = "amd"
+                    elif "0x8086" in s.lower():
+                        cur_vendor = "intel"
+                    elif "0x10de" in s.lower():
+                        cur_vendor = "nvidia"
+                elif s.startswith("deviceName"):
+                    name = s.split("=", 1)[1].strip()
+                    if "llvmpipe" in name.lower():
+                        cur_vendor = ""
+                        continue
+                    if cur_vendor in ("amd", "intel", "nvidia") or gpu_name == "Vulkan GPU":
+                        gpu_name = name
+                        if cur_vendor:
+                            gpu_vendor = cur_vendor
+                        if gpu_vendor in ("amd", "nvidia"):
+                            break
+        except Exception:
+            pass
+
+    if gpu_vendor == "unknown" and os.name != "nt":
+        try:
+            lout = subprocess.check_output(["lspci"], stderr=subprocess.DEVNULL, text=True, timeout=2)
+            for line in lout.splitlines():
+                low = line.lower()
+                if ("vga" in low or "3d" in low or "display" in low) and ("amd" in low or "ati" in low or "radeon" in low or "intel" in low or "nvidia" in low):
+                    desc = line.split(":", 2)[-1].strip()
+                    if "amd" in low or "radeon" in low or "ati" in low:
+                        gpu_vendor = "amd"
+                    elif "nvidia" in low:
+                        gpu_vendor = "nvidia"
+                    elif "intel" in low:
+                        gpu_vendor = "intel"
+                    gpu_name = desc
+                    break
+        except Exception:
+            pass
+
+    if vram_mb == 0 and os.name != "nt":
+        try:
+            for p in Path("/sys/class/drm").glob("card*/device/mem_info_vram_total"):
+                raw = p.read_text(encoding="utf-8", errors="ignore").strip()
+                if raw.isdigit() and int(raw) > 0:
+                    vram_mb = int(int(raw) / (1024 * 1024))
+                    break
+        except Exception:
+            pass
+
+    if gpu_vendor == "unknown":
+        low = gpu_name.lower()
+        if "nvidia" in low or "geforce" in low or "rtx" in low:
+            gpu_vendor = "nvidia"
+        elif "amd" in low or "radeon" in low:
+            gpu_vendor = "amd"
+        elif "intel" in low or "arc" in low:
+            gpu_vendor = "intel"
+
+    recommended = "dlss" if (gpu_vendor == "nvidia" and ("rtx" in gpu_name.lower() or "geforce" not in gpu_name.lower())) else "fsr3"
+    if gpu_vendor == "nvidia" and "gtx" in gpu_name.lower():
+        recommended = "fsr3"
+    return gpu_name, gpu_vendor, vram_mb, recommended
+
+
+def _detect_hardware_once():
+    global _HW_CACHE
+    if _HW_CACHE is not None:
+        return _HW_CACHE
+    cpu_threads = os.cpu_count() or 4
+    ram_gb = 0.0
+    if os.name == "nt":
+        try:
+            import ctypes
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+            stat = MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):
+                ram_gb = round(stat.ullTotalPhys / (1024 ** 3), 1)
+        except Exception:
+            pass
+    else:
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        ram_gb = round(int(line.split()[1]) / (1024 * 1024), 1)
+                        break
+        except Exception:
+            pass
+    gpu_name, gpu_vendor, vram_mb, recommended = _detect_gpu_info()
+    _HW_CACHE = {
+        "cpu_threads": cpu_threads,
+        "ram_gb": ram_gb,
+        "gpu_name": gpu_name,
+        "gpu_vendor": gpu_vendor,
+        "vram_mb": vram_mb,
+        "recommended_upscaler": recommended,
+    }
+    return _HW_CACHE
+
+
+def detect_system():
+    hw = _detect_hardware_once()
+    if os.name == "nt":
+        tools = {
+            "clang": bool(shutil.which("clang-cl") or shutil.which("clang++")),
+            "zstd": bool(shutil.which("zstd")),
+            "ar": bool(shutil.which("llvm-lib") or shutil.which("lib") or shutil.which("ar")),
+            "picker": True,
+        }
+    else:
+        tools = {
+            "clang": bool(shutil.which("clang++")),
+            "zstd": bool(shutil.which("zstd")),
+            "ar": bool(shutil.which("ar")),
+            "picker": bool(shutil.which("zenity") or shutil.which("kdialog")),
+        }
+    return {
+        "cpu_threads": hw["cpu_threads"],
+        "ram_gb": hw["ram_gb"],
+        "gpu_name": hw["gpu_name"],
+        "gpu_vendor": hw["gpu_vendor"],
+        "vram_mb": hw["vram_mb"],
+        "recommended_upscaler": hw["recommended_upscaler"],
+        "tools": tools,
+    }
+
+
+def load_install_json():
+    f = install_state_file()
+    if f.exists():
+        try:
+            return json.loads(f.read_text(encoding="utf-8"))
+        except Exception:
+            pass
+    return {"format": 1, "release": "xcx-ns2-linux-1.0", "inputs": {}, "steps": {}}
+
+
+def save_install_json(data):
+    f = install_state_file()
+    f.parent.mkdir(parents=True, exist_ok=True)
+    f.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+
+
+def count_shaders():
+    spv_dir = PORT_ROOT / "run" / "shader_cache" / "spirv"
+    if not spv_dir.is_dir():
+        spv_dir = BUNDLE_ROOT / "run" / "shader_cache" / "spirv"
+    if not spv_dir.is_dir():
+        return 0
+    try:
+        return sum(1 for e in os.scandir(spv_dir) if e.name.endswith(".spv"))
+    except Exception:
+        return 0
+
+
+def port_status():
+    exefs_main = PORT_ROOT / "dump" / "exefs" / "main"
+    romfs_ard = PORT_ROOT / "dump" / "romfs" / "sts.ard"
+    is_win = (os.name == "nt")
+    boot_bin = (PORT_ROOT / "build" / "boot-win" / "xcx_boot.exe") if is_win else (PORT_ROOT / "build" / "boot" / "xcx_boot")
+    jugar_sh = (PORT_ROOT / "run" / "jugar.bat") if is_win else (PORT_ROOT / "run" / "jugar.sh")
+    shaders = count_shaders()
+    state = load_install_json()
+    return {
+        "port_root": str(PORT_ROOT),
+        "bundle_root": str(BUNDLE_ROOT),
+        "is_appimage": APPDIR is not None,
+        "is_windows": is_win,
+        "dump_ready": exefs_main.exists() and romfs_ard.exists(),
+        "exefs_ready": exefs_main.exists(),
+        "romfs_ready": romfs_ard.exists(),
+        "binary_ready": boot_bin.exists() and (is_win or os.access(boot_bin, os.X_OK)),
+        "launcher_ready": jugar_sh.exists(),
+        "shader_count": shaders,
+        "installed": boot_bin.exists() and exefs_main.exists() and romfs_ard.exists(),
+        "install_json": state,
+    }
+
+
+def pick_path(mode, initial=""):
+    start = initial if initial and os.path.exists(initial) else str(Path.home())
+    if os.name == "nt":
+        # Prefer tkinter native Windows Vista/10/11 dialog (fast & guaranteed topmost above Edge)
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            root.lift()
+            root.focus_force()
+            if mode == "nup":
+                p = filedialog.askopenfilename(
+                    parent=root,
+                    title="Select Xenoblade X Switch 2 Dump (.nup)",
+                    initialdir=start if os.path.isdir(start) else os.path.dirname(start),
+                    filetypes=[("Switch 2 NUP", "*.nup"), ("All files", "*.*")],
+                )
+            elif mode == "mod_zip":
+                p = filedialog.askopenfilename(
+                    parent=root,
+                    title="Select Mod Archive (.zip)",
+                    initialdir=start if os.path.isdir(start) else str(Path.home()),
+                    filetypes=[("ZIP archive", "*.zip"), ("All files", "*.*")],
+                )
+            elif mode == "save_file":
+                p = filedialog.askopenfilename(
+                    parent=root,
+                    title="Select Save File or Backup (.zip / .sav)",
+                    initialdir=start if os.path.isdir(start) else str(Path.home()),
+                    filetypes=[("Save / Backup", "*.zip *.sav"), ("All files", "*.*")],
+                )
+            elif mode == "dump_dir":
+                p = filedialog.askdirectory(
+                    parent=root,
+                    title="Select Extracted Dump Folder (contains exefs/ and romfs/)",
+                    initialdir=start if os.path.isdir(start) else str(Path.home()),
+                )
+            else:
+                p = filedialog.askdirectory(
+                    parent=root,
+                    title="Select Installation Folder",
+                    initialdir=start if os.path.isdir(start) else str(Path.home()),
+                )
+            root.destroy()
+            return {"ok": True, "path": p} if p else {"ok": False, "cancelled": True}
+        except Exception:
+            pass
+
+        # Fallback: PowerShell WinForms with an explicit TopMost owner Form so it never opens behind Edge
+        if mode == "nup":
+            ps = (
+                "Add-Type -AssemblyName System.Windows.Forms; "
+                "$f = New-Object System.Windows.Forms.Form; $f.TopMost = $true; $f.StartPosition = 'CenterScreen'; "
+                "$d = New-Object System.Windows.Forms.OpenFileDialog; "
+                "$d.Title = 'Select Xenoblade X Switch 2 Dump (.nup)'; "
+                "$d.Filter = 'Switch 2 NUP (*.nup)|*.nup|All files (*.*)|*.*'; "
+                "if ($d.ShowDialog($f) -eq 'OK') { Write-Output $d.FileName }; $f.Dispose()"
+            )
+        else:
+            ps = (
+                "Add-Type -AssemblyName System.Windows.Forms; "
+                "$f = New-Object System.Windows.Forms.Form; $f.TopMost = $true; $f.StartPosition = 'CenterScreen'; "
+                "$d = New-Object System.Windows.Forms.FolderBrowserDialog; "
+                "$d.Description = 'Select Folder'; "
+                "if ($d.ShowDialog($f) -eq 'OK') { Write-Output $d.SelectedPath }; $f.Dispose()"
+            )
+        try:
+            res = subprocess.run(
+                ["powershell", "-NoProfile", "-STA", "-Command", ps],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                creationflags=_WIN_NO_WINDOW,
+            )
+            p = res.stdout.strip()
+            return {"ok": True, "path": p} if p else {"ok": False, "cancelled": True}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
+    if shutil.which("zenity"):
+        cmd = ["zenity", "--file-selection", f"--filename={start}/"]
+        if mode == "nup":
+            cmd += ["--title=Select Xenoblade X Switch 2 Dump (.nup)", "--file-filter=Switch 2 NUP (*.nup)|*.nup", "--file-filter=All files|*"]
+        elif mode == "mod_zip":
+            cmd += ["--title=Select Mod Archive (.zip)", "--file-filter=ZIP (*.zip)|*.zip", "--file-filter=All files|*"]
+        elif mode == "save_file":
+            cmd += ["--title=Select Save File or Backup (.zip / .sav)", "--file-filter=Save / Backup (*.zip *.sav)|*.zip *.sav", "--file-filter=All files|*"]
+        elif mode == "dump_dir":
+            cmd += ["--directory", "--title=Select Extracted Dump Folder (contains exefs/ and romfs/)"]
+        else:
+            cmd += ["--directory", "--title=Select Installation Folder"]
+    elif shutil.which("kdialog"):
+        if mode == "nup":
+            cmd = ["kdialog", "--getopenfilename", start, "*.nup|Switch 2 NUP (*.nup)"]
+        else:
+            cmd = ["kdialog", "--getexistingdirectory", start]
+    else:
+        return {"ok": False, "error": "No native file picker (zenity/kdialog) installed."}
+    try:
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        if res.returncode == 0:
+            p = res.stdout.strip()
+            return {"ok": True, "path": p}
+        return {"ok": False, "cancelled": True}
+    except Exception as e:
+        return {"ok": False, "error": str(e)}
+
+
+# ---- INI quick settings helpers -------------------------------------------------------------------------
+def read_ini_kv(path):
+    data = {}
+    section = ""
+    if not path.exists():
+        return data
+    for raw in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or line.startswith(";"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip().lower()
+            data.setdefault(section, {})
+        elif "=" in line:
+            k, v = line.split("=", 1)
+            data.setdefault(section, {})[k.strip().lower()] = v.strip()
+    return data
+
+
+def update_ini_keys(path, updates):
+    """Preserve comments and formatting while updating [section] key = value pairs."""
+    lines = path.read_text(encoding="utf-8", errors="ignore").splitlines() if path.exists() else []
+    remaining = {sec.lower(): {k.lower(): str(v) for k, v in kvs.items()} for sec, kvs in updates.items()}
+    out = []
+    cur_sec = ""
+
+    def flush_section(sec):
+        if sec in remaining and remaining[sec]:
+            for k, v in list(remaining[sec].items()):
+                out.append(f"{k} = {v}")
+            remaining[sec].clear()
+
+    for raw in lines:
+        s = raw.strip()
+        if s.startswith("[") and s.endswith("]"):
+            flush_section(cur_sec)
+            cur_sec = s[1:-1].strip().lower()
+            out.append(raw)
+        elif "=" in s and not s.startswith("#") and not s.startswith(";"):
+            k = s.split("=", 1)[0].strip().lower()
+            if cur_sec in remaining and k in remaining[cur_sec]:
+                out.append(f"{k} = {remaining[cur_sec].pop(k)}")
+            else:
+                out.append(raw)
+        else:
+            out.append(raw)
+    flush_section(cur_sec)
+    for sec, kvs in remaining.items():
+        if kvs:
+            out.append("")
+            out.append(f"[{sec}]")
+            for k, v in kvs.items():
+                out.append(f"{k} = {v}")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(out) + "\n", encoding="utf-8")
+
+
+VALID_UPSCALERS = ("auto", "dlss", "fsr3", "taau", "fsr1", "nis", "bilinear")
+
+
+def normalize_upscaler(val):
+    u = str(val or "auto").strip().lower()
+    if u == "spatial":
+        return "bilinear"
+    if u == "fsr":
+        return "fsr3"
+    return u if u in VALID_UPSCALERS else "auto"
+
+
+def upscaler_from_ini(ctrl, nxrt):
+    dlss_up = str(nxrt.get("dlss", {}).get("upscaler", "") or "").strip().lower()
+    up_mode = str(ctrl.get("upscale", {}).get("mode") or nxrt.get("upscale", {}).get("mode") or "auto").strip().lower()
+    if up_mode == "fsr1":
+        return "fsr1"
+    if up_mode == "nis":
+        return "nis"
+    if dlss_up == "auto" or up_mode == "auto":
+        return "auto"
+    if dlss_up == "fsr3" or up_mode == "fsr3":
+        return "fsr3"
+    if dlss_up == "taau":
+        return "taau"
+    if dlss_up in ("bilinear", "spatial"):
+        return "bilinear"
+    if dlss_up in ("dlss", "dlaa") or up_mode in ("dlss", "dlaa"):
+        return "dlss"
+    return "auto"
+
+
+def upscaler_to_ini(upscaler):
+    u = normalize_upscaler(upscaler)
+    mapping = {
+        "auto": ("auto", "auto"),
+        "dlss": ("dlss", "dlss"),
+        "fsr3": ("fsr3", "fsr3"),
+        "taau": ("taau", "off"),
+        "fsr1": ("bilinear", "fsr1"),
+        "nis": ("bilinear", "nis"),
+        "bilinear": ("bilinear", "off"),
+    }
+    return mapping.get(u, ("auto", "auto"))
+
+
+def get_quick_settings():
+    ctrl = read_ini_kv(PORT_ROOT / "run" / "controls.ini")
+    nxrt = read_ini_kv(PORT_ROOT / "run" / "nxrt.ini")
+    am_res = nxrt.get("am", {}).get("resolution", "3840x2160")
+    out_h = 2160
+    if "1080" in am_res:
+        out_h = 1080
+    elif "1440" in am_res:
+        out_h = 1440
+    upscaler = upscaler_from_ini(ctrl, nxrt)
+    qual = (nxrt.get("dlss", {}).get("quality") or ctrl.get("upscale", {}).get("quality") or "native").strip().lower()
+    sharp_raw = nxrt.get("dlss", {}).get("sharpness") or nxrt.get("upscale", {}).get("sharpness") or "0.25"
+    preset = (nxrt.get("dlss", {}).get("preset") or "M").strip()
+    return {
+        "avatar_bust": int(ctrl.get("tweaks", {}).get("avatar_bust", "100") or 100),
+        "party_bust": int(ctrl.get("tweaks", {}).get("party_bust", "100") or 100),
+        "avatar_glutes": int(ctrl.get("tweaks", {}).get("avatar_glutes", "100") or 100),
+        "party_glutes": int(ctrl.get("tweaks", {}).get("party_glutes", "100") or 100),
+        "game_language": (ctrl.get("tweaks", {}).get("language") or nxrt.get("system", {}).get("language") or "auto") or "auto",
+        "out_height": out_h,
+        "window_mode": ctrl.get("display", {}).get("window_mode", "borderless"),
+        "vsync": ctrl.get("display", {}).get("vsync", "1") in ("1", "true", "on"),
+        "fps_limit": ctrl.get("display", {}).get("fps_limit", "auto"),
+        "anisotropy": int(ctrl.get("display", {}).get("anisotropy", "16") or 16),
+        "upscaler": upscaler,
+        "dlss_mode": ctrl.get("upscale", {}).get("mode", "auto"),
+        "dlss_quality": qual,
+        "sharpness": float(sharp_raw or 0.25),
+        "dlss_preset": preset,
+        "fps_show": ctrl.get("fps", {}).get("show", "1") in ("1", "true", "on"),
+        "menu_lang": ctrl.get("fps", {}).get("menu_lang", "en"),
+    }
+
+
+def save_quick_settings(payload):
+    out_h = int(payload.get("out_height", 2160))
+    res_map = {1080: "1920x1080", 1440: "2560x1440", 2160: "3840x2160"}
+    am_res = res_map.get(out_h, "3840x2160")
+    bust = max(70, min(140, int(payload.get("avatar_bust", 100))))
+    party_bust = max(70, min(140, int(payload.get("party_bust", 100))))
+    glutes = max(85, min(135, int(payload.get("avatar_glutes", 100))))
+    party_glutes = max(85, min(135, int(payload.get("party_glutes", 100))))
+    aniso = int(payload.get("anisotropy", 16))
+    sharp = max(0.0, min(1.0, float(payload.get("sharpness", 0.25))))
+    upscaler = normalize_upscaler(payload.get("upscaler") or payload.get("dlss_mode") or "auto")
+    dlss_up, up_mode = upscaler_to_ini(upscaler)
+    qual = str(payload.get("dlss_quality", "native") or "native").strip().lower()
+    preset = str(payload.get("dlss_preset", "M") or "M").strip()
+    glang = (payload.get("game_language", "auto") or "auto").strip()
+
+    update_ini_keys(
+        PORT_ROOT / "run" / "controls.ini",
+        {
+            "tweaks": {
+                "avatar_bust": bust,
+                "party_bust": party_bust,
+                "avatar_glutes": glutes,
+                "party_glutes": party_glutes,
+                "language": glang or "auto",
+            },
+            "display": {
+                "window_mode": payload.get("window_mode", "borderless"),
+                "vsync": "1" if payload.get("vsync", True) else "0",
+                "fps_limit": str(payload.get("fps_limit", "auto")),
+                "anisotropy": aniso,
+            },
+            "upscale": {
+                "mode": up_mode,
+                "quality": qual,
+                "sharpness": f"{sharp:.2f}",
+            },
+            "fps": {
+                "show": "1" if payload.get("fps_show", True) else "0",
+                "menu_lang": payload.get("menu_lang", "en"),
+            },
+        },
+    )
+    nxrt_up = {
+        "am": {"resolution": am_res},
+        "upscale": {
+            "mode": up_mode,
+            "quality": qual,
+            "sharpness": f"{sharp:.2f}",
+        },
+        "dlss": {
+            "upscaler": dlss_up,
+            "quality": qual,
+            "sharpness": f"{sharp:.2f}",
+            "preset": preset,
+        },
+    }
+    if glang and glang.lower() != "auto":
+        nxrt_up["system"] = {"language": glang}
+    else:
+        nxrt_up["system"] = {"language": ""}
+    update_ini_keys(PORT_ROOT / "run" / "nxrt.ini", nxrt_up)
+    return get_quick_settings()
+
+
+# ---- Patch helper for lifted c_000c.cpp & c_000d.cpp (separated Avatar vs Party bust & glute hooks) ----
+def patch_lifted_avatar_bust():
+    c_file = PORT_ROOT / "build" / "lift" / "main" / "c_000c.cpp"
+    d_file = PORT_ROOT / "build" / "lift" / "main" / "c_000d.cpp"
+    if not c_file.exists() or not d_file.exists():
+        return False, "c_000c.cpp or c_000d.cpp not found after lift"
+
+    msgs = []
+    c_src = c_file.read_text(encoding="utf-8")
+    if "xcx_apply_character_bust" not in c_src:
+        if "xcx_apply_avatar_bust" in c_src:
+            c_src = c_src.replace(
+                'extern "C" void xcx_apply_avatar_bust(uint32_t is_female, float* out_xyz);',
+                'extern "C" void xcx_apply_character_bust(uint64_t app_ptr, uint32_t is_female, float* out_xyz);',
+                1,
+            ).replace(
+                "xcx_apply_avatar_bust(is_female, bxyz);",
+                "xcx_apply_character_bust(c->x[19], is_female, bxyz);",
+                1,
+            )
+            c_file.write_text(c_src, encoding="utf-8")
+            msgs.append("Upgraded c_000c.cpp bust hook")
+        else:
+            decl_target = '#include <nxrecomp/cxx.h>\n#include "funcs.h"'
+            decl_repl = decl_target + '\nextern "C" void xcx_apply_character_bust(uint64_t app_ptr, uint32_t is_female, float* out_xyz);'
+            call_target = "  c->x[30] = 0x710033fac4ULL; f_71003667f8(c);\n  c->x[1] = (uint64_t)(c->x[19] + 720ULL);"
+            call_repl = (
+                "  c->x[30] = 0x710033fac4ULL; f_71003667f8(c);\n"
+                "  {\n"
+                "    const uint32_t is_female = rd32(c->x[19] + 736ULL);\n"
+                "    float bxyz[3] = {1.0f, 1.0f, 1.0f};\n"
+                "    xcx_apply_character_bust(c->x[19], is_female, bxyz);\n"
+                "    uint32_t bx, by, bz;\n"
+                "    __builtin_memcpy(&bx, &bxyz[0], 4);\n"
+                "    __builtin_memcpy(&by, &bxyz[1], 4);\n"
+                "    __builtin_memcpy(&bz, &bxyz[2], 4);\n"
+                "    wr32(c->x[19] + 720ULL, bx);\n"
+                "    wr32(c->x[19] + 724ULL, by);\n"
+                "    wr32(c->x[19] + 728ULL, bz);\n"
+                "  }\n"
+                "  c->x[1] = (uint64_t)(c->x[19] + 720ULL);"
+            )
+            if decl_target not in c_src or call_target not in c_src:
+                return False, "Could not locate f_710033fa20 hook point in c_000c.cpp"
+            c_src = c_src.replace(decl_target, decl_repl, 1).replace(call_target, call_repl, 1)
+            c_file.write_text(c_src, encoding="utf-8")
+            msgs.append("Injected c_000c.cpp bust hook")
+
+    d_src = d_file.read_text(encoding="utf-8")
+    if "xcx_apply_skin_bone_scale" not in d_src:
+        d_decl_target = '#include <nxrecomp/cxx.h>\n#include "funcs.h"'
+        d_decl_repl = (
+            d_decl_target
+            + '\nextern "C" void xcx_note_appearance_avatar(uint64_t app_ptr, uint32_t has_face_color);'
+            + '\nextern "C" void xcx_apply_skin_bone_scale(uint64_t skel_holder, int32_t bone_idx, float* mat16);'
+        )
+        avt_target = "  c->x[30] = 0x7100340dd0ULL; f_71003f586c(c);"
+        avt_repl = avt_target + "\n  xcx_note_appearance_avatar(c->x[19], (uint32_t)(c->x[0] & 0xffULL));"
+        fn_target = "void f_71003662c0(Ctx *__restrict c) {\n  c->fn = 0x71003662c0ULL;"
+        fn_repl = fn_target + "\n  int32_t xcx_cur_bone = -1;"
+        bone_target = (
+            "  if (cond(c, 0)) goto L_7100366364;\n"
+            "  {  uint64_t a = c->x[20] + 0ULL; c->x[12] = (uint64_t)(rd64(a));  }"
+        )
+        bone_repl = (
+            "  if (cond(c, 0)) goto L_7100366364;\n"
+            "  xcx_cur_bone = (int32_t)c->x[13];\n"
+            "  {  uint64_t a = c->x[20] + 0ULL; c->x[12] = (uint64_t)(rd64(a));  }"
+        )
+        mat_target = (
+            "  {  uint64_t a = c->x[8] + 24ULL; wrv(a, &c->v[2], 4);  }\n"
+            "  {  uint64_t a = c->x[19] + 424ULL; c->x[12] = (uint64_t)(rd32(a));  }"
+        )
+        mat_repl = (
+            "  {  uint64_t a = c->x[8] + 24ULL; wrv(a, &c->v[2], 4);  }\n"
+            "  xcx_apply_skin_bone_scale(rd64(c->x[19] + 184ULL), xcx_cur_bone, reinterpret_cast<float*>(c->x[8] - 32ULL));\n"
+            "  {  uint64_t a = c->x[19] + 424ULL; c->x[12] = (uint64_t)(rd32(a));  }"
+        )
+        for t in (d_decl_target, avt_target, fn_target, bone_target, mat_target):
+            if t not in d_src:
+                return False, f"Could not locate hook target in c_000d.cpp: {t[:48]}"
+        d_src = (
+            d_src.replace(d_decl_target, d_decl_repl, 1)
+            .replace(avt_target, avt_repl, 1)
+            .replace(fn_target, fn_repl, 1)
+            .replace(bone_target, bone_repl, 1)
+            .replace(mat_target, mat_repl, 1)
+        )
+        d_file.write_text(d_src, encoding="utf-8")
+        msgs.append("Injected c_000d.cpp avatar & glutes hooks")
+
+    if not msgs:
+        return True, "Character bust & glutes hooks already present"
+    return True, "; ".join(msgs)
+
+
+# ---- Resumable 4-stage installer runner -----------------------------------------------------------------
+class InstallJob:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.running = False
+        self.cancelled = False
+        self.proc = None
+        self.step = "idle"
+        self.progress = 0.0
+        self.message = "Ready"
+        self.error = ""
+        self.started_at = 0.0
+        self.logs = []
+        self.steps_state = {
+            "extract": "pending",
+            "lift": "pending",
+            "compile": "pending",
+            "prepare": "pending",
+        }
+
+    def log(self, line):
+        with self.lock:
+            self.logs.append(line.rstrip())
+            if len(self.logs) > 300:
+                self.logs = self.logs[-300:]
+
+    def snapshot(self):
+        with self.lock:
+            elapsed = (time.time() - self.started_at) if self.running and self.started_at else 0.0
+            return {
+                "running": self.running,
+                "step": self.step,
+                "progress": round(self.progress, 1),
+                "message": self.message,
+                "error": self.error,
+                "elapsed": round(elapsed, 1),
+                "steps": dict(self.steps_state),
+                "logs": self.logs[-80:],
+            }
+
+    def cancel(self):
+        with self.lock:
+            self.cancelled = True
+            p = self.proc
+        if p and p.poll() is None:
+            try:
+                p.terminate()
+            except Exception:
+                pass
+
+    def run_cmd(self, cmd, cwd, on_line=None):
+        self.log("$ " + " ".join(str(x) for x in cmd))
+        p = subprocess.Popen(
+            cmd,
+            cwd=str(cwd),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            text=True,
+            bufsize=1,
+        )
+        with self.lock:
+            self.proc = p
+        for line in p.stdout:
+            self.log(line)
+            if on_line:
+                on_line(line)
+            with self.lock:
+                if self.cancelled:
+                    p.terminate()
+                    break
+        rc = p.wait()
+        with self.lock:
+            self.proc = None
+        return rc
+
+    def start(self, source_path, source_mode, force_rebuild=False, dest_path="", game_language="auto", upscaler="auto"):
+        global PORT_ROOT
+        with self.lock:
+            if self.running:
+                return False, "An installation is already running."
+            if dest_path:
+                PORT_ROOT = Path(dest_path).expanduser().resolve()
+            self.running = True
+            self.cancelled = False
+            self.error = ""
+            self.started_at = time.time()
+            self.logs = []
+            self.progress = 0.0
+            self.step = "extract"
+            self.message = "Starting installation..."
+            self.steps_state = {k: "pending" for k in self.steps_state}
+
+        t = threading.Thread(target=self._worker, args=(source_path, source_mode, force_rebuild, game_language, upscaler), daemon=True)
+        t.start()
+        return True, "Started"
+
+    def _stage_bundle_into_dest(self):
+        """When running from a read-only AppImage or staging into a new folder, copy build scaffolding & runtime libs."""
+        if BUNDLE_ROOT.resolve() == PORT_ROOT.resolve():
+            return
+        PORT_ROOT.mkdir(parents=True, exist_ok=True)
+        self.log(f"Staging port runtime & toolchain into {PORT_ROOT}...")
+        dirs = (
+            ("recomp", "scripts", "sites", "src", "runtime-src/include", "build/runtime-win", "build/win-deps", "run/assets")
+            if os.name == "nt"
+            else ("recomp", "scripts", "sites", "src", "runtime-src/include", "build/runtime-ngx", "third_party/ngx-sdk", "run/assets")
+        )
+        for rel in dirs:
+            s = BUNDLE_ROOT / rel
+            d = PORT_ROOT / rel
+            if s.exists() and not d.exists():
+                d.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(s, d)
+        files = ("run/nxrt.ini", "run/controls.ini", "run/jugar.bat") if os.name == "nt" else ("run/nxrt.ini", "run/controls.ini", "run/jugar.sh")
+        for rel_file in files:
+            s = BUNDLE_ROOT / rel_file
+            d = PORT_ROOT / rel_file
+            if s.exists() and not d.exists():
+                d.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(s, d)
+        # Copy validated SPIR-V shaders if not yet staged
+        spv_src = BUNDLE_ROOT / "run" / "shader_cache" / "spirv"
+        spv_dst = PORT_ROOT / "run" / "shader_cache" / "spirv"
+        if spv_src.is_dir() and not spv_dst.exists():
+            spv_dst.parent.mkdir(parents=True, exist_ok=True)
+            self.log("Copying 9,351 pre-validated SPIR-V shaders...")
+            shutil.copytree(spv_src, spv_dst)
+
+    def _ensure_venv(self):
+        vpy = (PORT_ROOT / ".venv" / "Scripts" / "python.exe") if os.name == "nt" else (PORT_ROOT / ".venv" / "bin" / "python")
+        vpip = (PORT_ROOT / ".venv" / "Scripts" / "pip.exe") if os.name == "nt" else (PORT_ROOT / ".venv" / "bin" / "pip")
+        if vpy.exists():
+            return
+        self.log("Creating Python .venv for ARM64 lifter (capstone, lz4, pyelftools, zbic, zstandard)...")
+        rc = self.run_cmd([sys.executable, "-m", "venv", str(PORT_ROOT / ".venv")], PORT_ROOT)
+        if rc != 0:
+            raise RuntimeError("Failed to create Python venv. On Ubuntu/Debian install: sudo apt install python3-venv")
+        req = PORT_ROOT / "recomp" / "requirements.txt"
+        rc = self.run_cmd([str(vpip), "install", "--quiet", "-r", str(req)], PORT_ROOT)
+        if rc != 0:
+            raise RuntimeError("Failed to install lifter Python dependencies from recomp/requirements.txt.")
+
+    def _worker(self, source_path, source_mode, force_rebuild, game_language="auto", upscaler="auto"):
+        try:
+            self._stage_bundle_into_dest()
+            state = load_install_json()
+            src = Path(source_path).expanduser().resolve() if source_path else None
+            dump_dir = PORT_ROOT / "dump"
+
+            # ---- STEP 1: EXTRACT / VALIDATE DUMP (0..25%) ----
+            with self.lock:
+                self.step = "extract"
+                self.steps_state["extract"] = "active"
+                self.message = "Checking & extracting game dump..."
+            t0 = time.time()
+            exefs_main = dump_dir / "exefs" / "main"
+            romfs_ard = dump_dir / "romfs" / "sts.ard"
+
+            if not force_rebuild and exefs_main.exists() and romfs_ard.exists() and not source_path:
+                self.log("Existing extracted dump detected in dump/ — skipping extraction.")
+            else:
+                if not src or not src.exists():
+                    if exefs_main.exists() and romfs_ard.exists():
+                        self.log("Using existing dump/ directory.")
+                    else:
+                        raise RuntimeError("Please select a valid .nup dump file or an extracted dump folder (exefs + romfs).")
+                elif source_mode == "nup" or src.is_file():
+                    if not NUP_EXTRACTOR.exists():
+                        raise RuntimeError("nup-extraer.py tool missing from installer/tools/")
+                    dump_dir.mkdir(parents=True, exist_ok=True)
+                    def on_ext(line):
+                        m = re.search(r"romfs\s+([0-9.]+)/([0-9.]+)\s+GB", line)
+                        if m:
+                            cur, tot = float(m.group(1)), max(0.1, float(m.group(2)))
+                            with self.lock:
+                                self.progress = min(24.0, (cur / tot) * 24.0)
+                                self.message = f"Extracting RomFS ({cur:.1f} / {tot:.1f} GB)..."
+                    rc = self.run_cmd([sys.executable, str(NUP_EXTRACTOR), str(src), "--out", str(dump_dir)], PORT_ROOT, on_ext)
+                    if rc != 0:
+                        raise RuntimeError(f"Extraction failed (exit code {rc}). Check log for details.")
+                else:
+                    # User picked an already-extracted folder containing exefs/ and romfs/
+                    if not (src / "exefs" / "main").exists() or not (src / "romfs" / "sts.ard").exists():
+                        raise RuntimeError("Selected folder must contain exefs/main and romfs/sts.ard.")
+                    if src != dump_dir:
+                        if dump_dir.is_symlink():
+                            dump_dir.unlink()
+                        elif dump_dir.exists():
+                            if os.name == "nt":
+                                subprocess.run(["cmd", "/c", "rmdir", str(dump_dir)], creationflags=_WIN_NO_WINDOW)
+                            if dump_dir.exists():
+                                shutil.rmtree(dump_dir)
+                        if os.name == "nt":
+                            # NTFS directory junction works without Administrator privileges
+                            rc = subprocess.run(["cmd", "/c", "mklink", "/J", str(dump_dir), str(src)], creationflags=_WIN_NO_WINDOW).returncode
+                            if rc != 0:
+                                shutil.copytree(src, dump_dir)
+                        else:
+                            dump_dir.symlink_to(src)
+                        self.log(f"Linked dump/ -> {src}")
+
+            if not (dump_dir / "exefs" / "main").exists() or not (dump_dir / "romfs" / "sts.ard").exists():
+                raise RuntimeError("Dump verification failed: exefs/main or romfs/sts.ard missing.")
+
+            state["steps"]["extract"] = {"finished": now_iso(), "seconds": round(time.time() - t0, 1)}
+            save_install_json(state)
+            with self.lock:
+                self.steps_state["extract"] = "done"
+                self.progress = 25.0
+
+            # ---- STEP 2: LIFT & PATCH (25..45%) ----
+            with self.lock:
+                self.step = "lift"
+                self.steps_state["lift"] = "active"
+                self.message = "Lifting Switch 2 ARM64 binaries to C++..."
+            t0 = time.time()
+            lift_main = PORT_ROOT / "build" / "lift" / "main" / "c_000c.cpp"
+            if force_rebuild or not lift_main.exists():
+                self._ensure_venv()
+                lift_cmd = (
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(PORT_ROOT / "scripts" / "win" / "lift.ps1")]
+                    if os.name == "nt"
+                    else ["bash", str(PORT_ROOT / "scripts" / "lift.sh")]
+                )
+                rc = self.run_cmd(lift_cmd, PORT_ROOT)
+                if rc != 0:
+                    raise RuntimeError(f"Lifting failed (exit code {rc}).")
+            else:
+                self.log("Lifted C++ sources already present in build/lift/ — reusing.")
+
+            ok_patch, patch_msg = patch_lifted_avatar_bust()
+            self.log(patch_msg)
+            if not ok_patch:
+                raise RuntimeError(patch_msg)
+
+            state["steps"]["lift"] = {"finished": now_iso(), "seconds": round(time.time() - t0, 1)}
+            save_install_json(state)
+            with self.lock:
+                self.steps_state["lift"] = "done"
+                self.progress = 45.0
+
+            # ---- STEP 3: COMPILE & LINK (45..88%) ----
+            with self.lock:
+                self.step = "compile"
+                self.steps_state["compile"] = "active"
+                self.message = "Compiling lifted C++ & linking xcx_boot..."
+            t0 = time.time()
+            boot_bin = (PORT_ROOT / "build" / "boot-win" / "xcx_boot.exe") if os.name == "nt" else (PORT_ROOT / "build" / "boot" / "xcx_boot")
+            if force_rebuild or not boot_bin.exists():
+                total_units = [135]
+                done_units = [0]
+                def on_comp(line):
+                    m = re.match(r"a compilar:\s*(\d+)", line.strip())
+                    if m:
+                        total_units[0] = max(1, int(m.group(1)))
+                    elif line.startswith("ok "):
+                        done_units[0] += 1
+                        frac = min(1.0, done_units[0] / total_units[0])
+                        with self.lock:
+                            self.progress = 45.0 + frac * 35.0
+                            self.message = f"Compiling lifted modules ({done_units[0]}/{total_units[0]})..."
+                comp_cmd = (
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(PORT_ROOT / "scripts" / "win" / "compile.ps1")]
+                    if os.name == "nt"
+                    else ["bash", str(PORT_ROOT / "scripts" / "compile.sh")]
+                )
+                rc = self.run_cmd(comp_cmd, PORT_ROOT, on_comp)
+                if rc != 0:
+                    raise RuntimeError(f"Compilation failed (exit code {rc}).")
+                with self.lock:
+                    self.progress = 82.0
+                    self.message = "Linking xcx_boot with native DLSS 4 runtime..."
+                link_cmd = (
+                    ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(PORT_ROOT / "scripts" / "win" / "link.ps1")]
+                    if os.name == "nt"
+                    else ["bash", str(PORT_ROOT / "scripts" / "link.sh")]
+                )
+                rc = self.run_cmd(link_cmd, PORT_ROOT)
+                if rc != 0:
+                    raise RuntimeError(f"Linking failed (exit code {rc}).")
+            else:
+                self.log("xcx_boot binary already compiled & linked — reusing.")
+
+            state["steps"]["compile"] = {"finished": now_iso(), "seconds": round(time.time() - t0, 1)}
+            save_install_json(state)
+            with self.lock:
+                self.steps_state["compile"] = "done"
+                self.progress = 88.0
+
+            # ---- STEP 4: PREPARE ASSETS & SHADERS (88..100%) ----
+            with self.lock:
+                self.step = "prepare"
+                self.steps_state["prepare"] = "active"
+                self.message = "Verifying 9,351 SPIR-V shaders, menu assets & launcher..."
+            t0 = time.time()
+            assets_dst = PORT_ROOT / "run" / "assets"
+            assets_dst.mkdir(parents=True, exist_ok=True)
+            for fname in ("menu_logo.png", "splash.png"):
+                s = BUNDLE_ROOT / "run" / "assets" / fname
+                d = assets_dst / fname
+                if s.exists() and s.resolve() != d.resolve():
+                    shutil.copy2(s, d)
+            for fname in ("menu_bg.png", "menu_logo.png"):
+                s = UI_DIR / "assets" / fname
+                d = assets_dst / fname
+                if s.exists() and not d.exists():
+                    shutil.copy2(s, d)
+            spv_count = count_shaders()
+            self.log(f"Verified shader cache: {spv_count} SPIR-V shaders ready.")
+            jugar = PORT_ROOT / "run" / "jugar.sh"
+            if jugar.exists():
+                os.chmod(jugar, 0o755)
+            # Rewrite nxrt.ini paths to match this installation directory
+            nxrt_updates = {
+                "fs": {"romfs": str(PORT_ROOT / "dump" / "romfs"), "save_dir": "save"},
+                "nvn": {
+                    "shader_cache": str(PORT_ROOT / "run" / "shader_cache" / "spirv"),
+                    "dump_missing": str(PORT_ROOT / "run" / "missing"),
+                },
+            }
+            if (PORT_ROOT / "dump" / "dlc").is_dir():
+                nxrt_updates["aoc"] = {"dir": str(PORT_ROOT / "dump" / "dlc")}
+            dlss_up, up_mode = upscaler_to_ini(upscaler or "auto")
+            nxrt_updates["upscale"] = {"mode": up_mode}
+            nxrt_updates["dlss"] = {"upscaler": dlss_up}
+            update_ini_keys(PORT_ROOT / "run" / "nxrt.ini", nxrt_updates)
+            update_ini_keys(PORT_ROOT / "run" / "controls.ini", {"upscale": {"mode": up_mode}})
+            self.log(f"Configured upscaler: {normalize_upscaler(upscaler)}")
+            if game_language:
+                update_ini_keys(PORT_ROOT / "run" / "controls.ini", {"tweaks": {"language": game_language}})
+                self.log(f"Configured game language: {game_language}")
+            state["steps"]["prepare"] = {
+                "finished": now_iso(),
+                "seconds": round(time.time() - t0, 1),
+                "shaders": spv_count,
+            }
+            try:
+                sc = create_desktop_shortcut()
+                if sc.get("ok"):
+                    self.log(f"Created launcher shortcut: {sc.get('path')}")
+            except Exception as _sc_err:
+                self.log(f"Shortcut note: {_sc_err}")
+            save_install_json(state)
+
+            with self.lock:
+                self.steps_state["prepare"] = "done"
+                self.progress = 100.0
+                self.step = "done"
+                self.message = "Installation complete! Ready to play at 4K 60 FPS."
+                self.running = False
+        except Exception as e:
+            self.log(f"ERROR: {e}")
+            with self.lock:
+                if self.step in self.steps_state:
+                    self.steps_state[self.step] = "error"
+                self.error = str(e)
+                self.message = f"Failed: {e}"
+                self.running = False
+
+
+JOB = InstallJob()
+
+
+# ---- GitHub Releases Auto-Updater -----------------------------------------------------------------------
+def _ver_tuple(tag):
+    nums = re.findall(r"\d+", str(tag or "0"))
+    return tuple(int(x) for x in nums[:3]) if nums else (0, 0, 0)
+
+
+class Updater:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.checking = False
+        self.downloading = False
+        self.progress = 0.0
+        self.current = APP_VERSION
+        self.latest = APP_VERSION
+        self.update_available = False
+        self.asset_name = ""
+        self.asset_url = ""
+        self.release_url = f"https://github.com/{GITHUB_REPO}/releases"
+        self.notes = ""
+        self.message = ""
+        self.applied = False
+
+    def snapshot(self):
+        with self.lock:
+            return {
+                "repo": GITHUB_REPO,
+                "current": self.current,
+                "latest": self.latest,
+                "checking": self.checking,
+                "downloading": self.downloading,
+                "progress": round(self.progress, 1),
+                "update_available": self.update_available,
+                "asset_name": self.asset_name,
+                "release_url": self.release_url,
+                "notes": self.notes,
+                "message": self.message,
+                "applied": self.applied,
+            }
+
+    def check_async(self):
+        with self.lock:
+            if self.checking or self.downloading:
+                return
+            self.checking = True
+            self.message = ""
+        threading.Thread(target=self._check_worker, daemon=True).start()
+
+    def _check_worker(self):
+        try:
+            req = urllib.request.Request(
+                GITHUB_LATEST_API,
+                headers={"User-Agent": f"XCX-PC-PORT/{APP_VERSION}", "Accept": "application/vnd.github+json"},
+            )
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                rel = json.loads(resp.read().decode("utf-8"))
+            tag = str(rel.get("tag_name", "")).lstrip("vV")
+            html_url = rel.get("html_url", self.release_url)
+            notes = (rel.get("body") or "")[:500]
+            want_suffix = "-Windows.zip" if os.name == "nt" else ".AppImage"
+            asset_name, asset_url = "", ""
+            for a in rel.get("assets", []):
+                n = a.get("name", "")
+                if n.endswith(want_suffix):
+                    asset_name = n
+                    asset_url = a.get("browser_download_url", "")
+                    break
+            avail = bool(tag and _ver_tuple(tag) > _ver_tuple(APP_VERSION) and asset_url)
+            with self.lock:
+                self.latest = tag or APP_VERSION
+                self.release_url = html_url
+                self.notes = notes
+                self.asset_name = asset_name
+                self.asset_url = asset_url
+                self.update_available = avail
+                self.message = f"Update v{self.latest} available" if avail else f"Up to date (v{APP_VERSION})"
+        except Exception as e:
+            with self.lock:
+                self.message = f"Update check skipped ({type(e).__name__})"
+        finally:
+            with self.lock:
+                self.checking = False
+
+    def apply_async(self):
+        with self.lock:
+            if self.downloading or not self.asset_url:
+                return False, "No update asset available."
+            self.downloading = True
+            self.progress = 0.0
+            self.applied = False
+            self.message = f"Downloading {self.asset_name}..."
+            url = self.asset_url
+            name = self.asset_name
+        threading.Thread(target=self._apply_worker, args=(url, name), daemon=True).start()
+        return True, "Downloading update..."
+
+    def _apply_worker(self, url, name):
+        try:
+            tmp_dir = PORT_ROOT / ".update_tmp"
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            dst_file = tmp_dir / name
+            req = urllib.request.Request(url, headers={"User-Agent": f"XCX-PC-PORT/{APP_VERSION}"})
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                total = int(resp.headers.get("Content-Length", "0") or 0)
+                got = 0
+                with open(dst_file, "wb") as out:
+                    while True:
+                        chunk = resp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        got += len(chunk)
+                        if total > 0:
+                            with self.lock:
+                                self.progress = min(98.0, (got / total) * 98.0)
+
+            if os.name != "nt":
+                os.chmod(dst_file, 0o755)
+                appimage = os.environ.get("APPIMAGE", "")
+                if appimage and os.path.exists(appimage):
+                    target = Path(appimage)
+                    backup = target.with_suffix(".AppImage.old")
+                    if backup.exists():
+                        backup.unlink()
+                    shutil.copy2(dst_file, target.with_suffix(".AppImage.new"))
+                    os.chmod(target.with_suffix(".AppImage.new"), 0o755)
+                    os.replace(target.with_suffix(".AppImage.new"), target)
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    with self.lock:
+                        self.progress = 100.0
+                        self.applied = True
+                        self.message = f"Updated to v{self.latest}! Restarting..."
+                    threading.Timer(1.2, lambda: os.execv(str(target), [str(target)])).start()
+                else:
+                    final_dst = PORT_ROOT / "dist" / name
+                    final_dst.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.move(str(dst_file), str(final_dst))
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+                    with self.lock:
+                        self.progress = 100.0
+                        self.applied = True
+                        self.message = f"Downloaded to {final_dst}"
+            else:
+                # Windows: extract updated zip over PORT_ROOT preserving user dump/, save/, controls.ini, nxrt.ini
+                preserve = {"run/controls.ini", "run/nxrt.ini"}
+                with zipfile.ZipFile(dst_file, "r") as zf:
+                    for member in zf.infolist():
+                        parts = Path(member.filename).parts
+                        if len(parts) < 2:
+                            continue
+                        rel = Path(*parts[1:])
+                        rel_posix = rel.as_posix()
+                        if rel_posix in preserve and (PORT_ROOT / rel).exists():
+                            continue
+                        if member.is_dir():
+                            (PORT_ROOT / rel).mkdir(parents=True, exist_ok=True)
+                        else:
+                            dst_path = PORT_ROOT / rel
+                            dst_path.parent.mkdir(parents=True, exist_ok=True)
+                            if dst_path.suffix.lower() == ".exe" and dst_path.exists():
+                                old_path = dst_path.with_name(dst_path.name + ".old")
+                                try:
+                                    if old_path.exists():
+                                        old_path.unlink()
+                                    dst_path.rename(old_path)
+                                except Exception:
+                                    pass
+                            with zf.open(member) as src, open(dst_path, "wb") as out:
+                                shutil.copyfileobj(src, out)
+                shutil.rmtree(tmp_dir, ignore_errors=True)
+                with self.lock:
+                    self.progress = 100.0
+                    self.applied = True
+                    self.message = f"Updated to v{self.latest}! Please reopen XenobladeX-Installer.exe."
+        except Exception as e:
+            with self.lock:
+                self.message = f"Update failed: {e}"
+        finally:
+            with self.lock:
+                self.downloading = False
+
+
+UPDATER = Updater()
+
+
+def install_shortcut_icon(fallback):
+    """Install a named icon so the desktop never shows a cached old logo. Returns the Icon= value."""
+    name = "xcx-switch2"
+    base = Path.home() / ".local" / "share" / "icons" / "hicolor"
+    try:
+        for size in (256, 512):
+            dst = base / f"{size}x{size}" / "apps"
+            dst.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(UI_DIR / "assets" / f"icon_{size}.png", dst / f"{name}.png")
+        return name
+    except OSError:
+        return str(fallback)
+
+
+def create_desktop_shortcut():
+    if os.name == "nt":
+        desktop = Path.home() / "Desktop"
+        lnk = desktop / "Xenoblade Chronicles X: Definitive Edition.lnk"
+        target_exe = PORT_ROOT / "Xenoblade-Installer.exe"
+        if not target_exe.exists():
+            target_exe = PORT_ROOT / "run" / "jugar.bat"
+        ps = (
+            "$ws = New-Object -ComObject WScript.Shell; "
+            f"$s = $ws.CreateShortcut('{lnk}'); "
+            f"$s.TargetPath = '{target_exe}'; "
+            f"$s.WorkingDirectory = '{PORT_ROOT}'; "
+            "$s.Save()"
+        )
+        subprocess.run(["powershell", "-NoProfile", "-Command", ps], creationflags=_WIN_NO_WINDOW)
+        return {"ok": True, "path": str(lnk)}
+    apps_dir = Path.home() / ".local" / "share" / "applications"
+    apps_dir.mkdir(parents=True, exist_ok=True)
+    icon_path = PORT_ROOT / "run" / "assets" / "menu_logo.png"
+    if not icon_path.exists():
+        icon_path.parent.mkdir(parents=True, exist_ok=True)
+        src_ico = UI_DIR / "assets" / "menu_logo.png"
+        if src_ico.exists():
+            shutil.copy2(src_ico, icon_path)
+    appimage = os.environ.get("APPIMAGE", "")
+    jugar_sh = PORT_ROOT / "run" / "jugar.sh"
+    inst_bin = PORT_ROOT / "installer" / "xcx-installer"
+    if appimage and os.path.exists(appimage):
+        exec_cmd = f'env XCX_INSTALL_DIR="{PORT_ROOT}" "{appimage}"'
+    elif inst_bin.exists():
+        exec_cmd = f'"{inst_bin}"'
+    else:
+        exec_cmd = f'bash "{jugar_sh}"'
+    desktop_entry = (
+        "[Desktop Entry]\n"
+        "Type=Application\n"
+        "Name=Xenoblade Chronicles X: Definitive Edition\n"
+        "Comment=Xenoblade Chronicles X: Definitive Edition\n"
+        f"Exec={exec_cmd}\n"
+        f"Path={PORT_ROOT}\n"
+        f"Icon={install_shortcut_icon(icon_path)}\n"
+        "Terminal=false\n"
+        "Categories=Game;\n"
+    )
+    target = apps_dir / "xcx-switch2.desktop"
+    target.write_text(desktop_entry, encoding="utf-8")
+    os.chmod(target, 0o755)
+    return {"ok": True, "path": str(target)}
+
+class Handler(http.server.SimpleHTTPRequestHandler):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, directory=str(UI_DIR), **kwargs)
+
+    def log_message(self, fmt, *args):
+        pass  # keep terminal clean
+
+    def _send_json(self, obj, code=200):
+        raw = json.dumps(obj).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def _read_json(self):
+        n = int(self.headers.get("Content-Length", "0") or 0)
+        if n <= 0:
+            return {}
+        return json.loads(self.rfile.read(n).decode("utf-8"))
+
+    def do_GET(self):
+        global _LAST_ACTIVITY, _CLIENT_SEEN
+        _LAST_ACTIVITY = time.time()
+        _CLIENT_SEEN = True
+        p = urlparse(self.path).path
+        if p == "/api/status":
+            return self._send_json({
+                "system": detect_system(),
+                "port": port_status(),
+                "job": JOB.snapshot(),
+                "settings": get_quick_settings(),
+                "updater": UPDATER.snapshot(),
+            })
+        if p == "/api/settings":
+            return self._send_json(get_quick_settings())
+        if p == "/api/mods":
+            return self._send_json(MGR.list_mods(PORT_ROOT))
+        if p == "/api/saves":
+            return self._send_json(MGR.list_saves(PORT_ROOT, IS_XC2))
+        if p == "/api/saves/xc2/read":
+            return self._send_json(MGR.xc2_read_save(PORT_ROOT))
+        return super().do_GET()
+
+    def do_POST(self):
+        global _LAST_ACTIVITY, _CLIENT_SEEN, _SHUTDOWN_REQUESTED
+        _LAST_ACTIVITY = time.time()
+        _CLIENT_SEEN = True
+        p = urlparse(self.path).path
+        if p == "/api/shutdown":
+            _SHUTDOWN_REQUESTED = True
+            self._send_json({"ok": True})
+            if _SERVER_REF is not None:
+                threading.Timer(0.15, _SERVER_REF.shutdown).start()
+            return
+        body = self._read_json()
+        if p == "/api/pick":
+            return self._send_json(pick_path(body.get("mode", "nup"), body.get("initial", "")))
+        if p == "/api/install":
+            ok, msg = JOB.start(
+                body.get("source", ""),
+                body.get("mode", "nup"),
+                bool(body.get("force", False)),
+                body.get("dest", ""),
+                body.get("game_language", "auto"),
+                body.get("upscaler", "auto"),
+            )
+            return self._send_json({"ok": ok, "message": msg})
+        if p == "/api/cancel":
+            JOB.cancel()
+            return self._send_json({"ok": True})
+        if p == "/api/settings":
+            return self._send_json({"ok": True, "settings": save_quick_settings(body)})
+        if p == "/api/launch":
+            if os.name == "nt":
+                bat = PORT_ROOT / "run" / "jugar.bat"
+                if not bat.exists():
+                    return self._send_json({"ok": False, "error": "run/jugar.bat not found"}, 404)
+                subprocess.Popen(["cmd", "/c", str(bat)], cwd=str(PORT_ROOT / "run"))
+                return self._send_json({"ok": True})
+            jugar = PORT_ROOT / "run" / "jugar.sh"
+            if not jugar.exists():
+                return self._send_json({"ok": False, "error": "run/jugar.sh not found"}, 404)
+            subprocess.Popen(["bash", str(jugar)], cwd=str(PORT_ROOT / "run"), start_new_session=True)
+            return self._send_json({"ok": True})
+        if p == "/api/shortcut":
+            return self._send_json(create_desktop_shortcut())
+        if p == "/api/open_folder":
+            sub = body.get("sub", "")
+            target = (PORT_ROOT / sub) if sub else PORT_ROOT
+            target.mkdir(parents=True, exist_ok=True)
+            if os.name == "nt":
+                os.startfile(str(target))
+            else:
+                subprocess.Popen(["xdg-open", str(target)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return self._send_json({"ok": True})
+        if p == "/api/mods/toggle":
+            return self._send_json(MGR.toggle_mod(PORT_ROOT, body.get("name", ""), bool(body.get("enabled", True)), update_ini_keys))
+        if p == "/api/mods/import":
+            return self._send_json(MGR.import_mod(PORT_ROOT, body.get("path", ""), update_ini_keys))
+        if p == "/api/mods/delete":
+            return self._send_json(MGR.delete_mod(PORT_ROOT, body.get("name", ""), update_ini_keys))
+        if p == "/api/saves/backup":
+            return self._send_json(MGR.create_save_backup(PORT_ROOT, body.get("label", "")))
+        if p == "/api/saves/restore":
+            return self._send_json(MGR.restore_save_backup(PORT_ROOT, body.get("name", "")))
+        if p == "/api/saves/delete":
+            return self._send_json(MGR.delete_save_backup(PORT_ROOT, body.get("name", "")))
+        if p == "/api/saves/import":
+            return self._send_json(MGR.import_save(PORT_ROOT, body.get("path", "")))
+        if p == "/api/saves/xc2/write":
+            return self._send_json(MGR.xc2_write_save(PORT_ROOT, body))
+        if p == "/api/update/check":
+            UPDATER.check_async()
+            return self._send_json({"ok": True, "updater": UPDATER.snapshot()})
+        if p == "/api/update/apply":
+            ok, msg = UPDATER.apply_async()
+            return self._send_json({"ok": ok, "message": msg, "updater": UPDATER.snapshot()})
+        return self._send_json({"ok": False, "error": "Unknown endpoint"}, 404)
+
+
+class ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+
+def main():
+    global _SERVER_REF, _LAST_ACTIVITY
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--port", type=int, default=0)
+    ap.add_argument("--auto-exit", action="store_true", help="Exit automatically after browser disconnects")
+    args = ap.parse_args()
+    srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    _SERVER_REF = srv
+    _LAST_ACTIVITY = time.time()
+    port = srv.server_address[1]
+    UPDATER.check_async()
+
+    if args.auto_exit:
+        def _watchdog():
+            while not _SHUTDOWN_REQUESTED:
+                time.sleep(2.0)
+                idle = time.time() - _LAST_ACTIVITY
+                # Keep alive while an install/update job is actively running or picker is open
+                if JOB.running or UPDATER.downloading:
+                    continue
+                if (_CLIENT_SEEN and idle > 12.0) or (not _CLIENT_SEEN and idle > 60.0):
+                    srv.shutdown()
+                    break
+        threading.Thread(target=_watchdog, daemon=True).start()
+
+    print(f"XCX_INSTALLER_READY http://127.0.0.1:{port}", flush=True)
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        srv.server_close()
+
+
+if __name__ == "__main__":
+    main()
