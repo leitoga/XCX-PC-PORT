@@ -49,13 +49,13 @@ This is a native **Linux x86_64** port of *Xenoblade Chronicles X: Definitive Ed
 
 - **This repository:** installer, recompilation tools, scripts, configuration and artwork.
 - **Not included:** shaders, translated game text, built binaries and anything else taken from the game.
-- **AppImage builds:** `XenobladeX-Switch2-Port-x86_64.AppImage` additionally bundles 9,351 shaders translated from the game. They are derived from the game and belong to its owners. They do not contain the game itself, and **you still need your own dump**.
+- **AppImage builds ([Releases](https://github.com/leitoga/XCX-PC-PORT/releases/latest)):** `XenobladeX-Switch2-Port-x86_64.AppImage` additionally bundles 9,351 shaders translated from the game. They are derived from the game and belong to its owners. They do not contain the game itself, and **you still need your own dump**.
 
 The full runtime source is in `runtime-src/`. NVIDIA's DLSS SDK is not included.
 
 ## Install
 
-1. Run `XenobladeX-Switch2-Port-x86_64.AppImage`.
+1. Download `XenobladeX-Switch2-Port-x86_64.AppImage` from [Releases](https://github.com/leitoga/XCX-PC-PORT/releases/latest), make it executable (`chmod +x XenobladeX-Switch2-Port-x86_64.AppImage`) and run it.
 2. Select **your own** `.nup` file or extracted dump folder, the install folder and the game language, then click **Install**.
 3. When the local build finishes, click **Play**.
 
