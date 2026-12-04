@@ -349,7 +349,20 @@ struct ArhLayer {
     std::string owner;
 };
 
+// A splice replaces bytes of an archive in the game's romfs at a fixed offset: <mod>/.ard/<archive>/<hex offset>.bin
+// overwrites /<archive>.ard from that offset on. It is how a mod changes one record of an archive whose index has no
+// offsets to repoint (Xenoblade X's arh2): the new record is packed to fit the old record's slot. Read into memory at
+// build, so splices are meant to be small; the last writer wins where two overlap.
+struct Splice {
+    std::string archive_path;   // "/sts.ard"
+    uint64_t off = 0;
+    std::vector<uint8_t> data;
+    std::string owner;
+};
+constexpr uint64_t kMaxSpliceBytes = 64ull << 20;
+
 struct ModsResult {
+    std::vector<Splice> splices;                // lowest -> highest priority
     std::map<std::string, std::wstring> recs;   // lower-case logical name -> <mod>/.ard/<name>.rec
     std::vector<TailSlice> tails;               // lowest -> highest priority, concatenated at ard_real_size
     std::vector<ArhLayer> arh_layers;           // lowest -> highest priority bf2.arh overrides
@@ -510,6 +523,39 @@ ModsResult apply_mods(Node& root, const std::filesystem::path& host_abs) {
                     out.recs[rel] = long_path(it->path().wstring());
                 }
                 NXLOG_I("mods", "mods: %s: %zu archive record(s)", name.c_str(), out.recs.size() - before);
+                // <mod>/.ard/<archive>/<hex offset>.bin splices
+                std::error_code sp_ec;
+                for (std::filesystem::directory_iterator ai(recs_dir, sp_ec), aend; !sp_ec && ai != aend; ai.increment(sp_ec)) {
+                    if (!ai->is_directory(sp_ec)) continue;
+                    std::string arch;
+                    if (!to_utf8(ai->path().filename().wstring(), arch) || arch.empty() || arch[0] == '.') continue;
+                    for (std::filesystem::directory_iterator bi(ai->path(), sp_ec), bend; !sp_ec && bi != bend; bi.increment(sp_ec)) {
+                        if (!bi->is_regular_file(sp_ec)) continue;
+                        std::string fn;
+                        if (!to_utf8(bi->path().filename().wstring(), fn) || fn.size() < 5 || fn.compare(fn.size() - 4, 4, ".bin") != 0) continue;
+                        std::string hex = fn.substr(0, fn.size() - 4);
+                        if (hex.size() > 2 && hex[0] == '0' && (hex[1] == 'x' || hex[1] == 'X')) hex = hex.substr(2);
+                        char* endp = nullptr;
+                        const unsigned long long at = std::strtoull(hex.c_str(), &endp, 16);
+                        if (hex.empty() || !endp || *endp != 0) {
+                            NXLOG_W("mods", "mods: %s: splice %s/%s is not named <hex offset>.bin: skipped", name.c_str(), arch.c_str(), fn.c_str());
+                            continue;
+                        }
+                        Splice sp;
+                        sp.archive_path = "/" + arch + ".ard";
+                        sp.off = at;
+                        sp.owner = name;
+                        std::vector<uint8_t> buf;
+                        const uint64_t fsz = std::filesystem::file_size(bi->path(), sp_ec);
+                        if (sp_ec || fsz == 0 || fsz > kMaxSpliceBytes || !read_whole_host_file(long_path(bi->path().wstring()), sp.data)) {
+                            NXLOG_W("mods", "mods: %s: cannot use splice %s/%s", name.c_str(), arch.c_str(), fn.c_str());
+                            sp_ec.clear();
+                            continue;
+                        }
+                        NXLOG_I("mods", "mods: %s: splice %s.ard +0x%llx, %zu byte(s)", name.c_str(), arch.c_str(), at, sp.data.size());
+                        out.splices.push_back(std::move(sp));
+                    }
+                }
                 std::error_code tail_ec;
                 const std::filesystem::path tail = recs_dir / "append.bin";
                 if (std::filesystem::is_regular_file(tail, tail_ec)) {
@@ -685,6 +731,7 @@ struct Layout {
     std::vector<FileRec> files;         // in data order
     std::map<std::string, uint32_t> by_path;
     std::map<std::string, std::wstring> ard_recs;   // M2: lower-case name -> <mod>/.ard/<name>.rec
+    std::vector<Splice> splices;                    // archive splices, lowest -> highest priority
     std::vector<TailSlice> ard_tails;               // M2b: concatenated <mod>/.ard/append.bin slices
     uint64_t ard_tail_size = 0;
 };
@@ -724,6 +771,7 @@ bool make_layout(const std::string& host_dir, Layout& L, std::string* err) {
         }
         ModsResult mr = apply_mods(root, abs);
         L.ard_recs = std::move(mr.recs);
+        L.splices = std::move(mr.splices);
         if (!mr.tails.empty() && mr.tail_size > 0) {
             // The image is ours to build, so the archive file can simply be longer than the archive: the bytes past the
             // real size come from each mod's append.bin slice in order, and the repointed entries read them. Nothing copies 15 GB.
@@ -973,6 +1021,26 @@ struct RomfsImage::Impl {
         std::wstring path;
         uint64_t size = 0;
     };
+    std::vector<Splice> splices;                          // archive splices, lowest -> highest priority
+    std::map<uint32_t, std::vector<size_t>> splices_by_file;   // file index -> indices into splices
+
+    // Overwrites dst (n bytes of file `file` from file_off) with every splice that overlaps it, in priority order.
+    void apply_splices(uint32_t file, uint64_t file_off, uint8_t* dst, uint64_t n) const {
+        auto it = splices_by_file.find(file);
+        if (it == splices_by_file.end()) return;
+        for (size_t k : it->second) {
+            const Splice& sp = splices[k];
+            const uint64_t s0 = sp.off, s1 = sp.off + sp.data.size();
+            const uint64_t a = std::max(s0, file_off), b = std::min(s1, file_off + n);
+            if (a >= b) continue;
+            std::memcpy(dst + (a - file_off), sp.data.data() + (a - s0), b - a);
+            static std::atomic<uint32_t> logged{0};
+            if (logged.fetch_add(1, std::memory_order_relaxed) < 16)
+                NXLOG_I("mods", "mods: splice from %s served at %s+0x%llx", sp.owner.c_str(), sp.archive_path.c_str(),
+                        static_cast<unsigned long long>(a));
+        }
+    }
+
     size_t ard_index = static_cast<size_t>(-1);          // the file index of bf2.ard, when the romfs holds one
     std::map<std::string, std::wstring> ard_recs;         // lower-case logical name -> <mod>/.ard/<name>.rec
     mutable std::map<uint64_t, ArdRec> ard_at;            // record offset -> .rec + byte size, learned when its header is read
@@ -1075,6 +1143,25 @@ bool RomfsImage::build(const std::string& host_dir, std::string* err) {
     p_->ard_recs = std::move(p_->l.ard_recs);
     p_->ard_tails = std::move(p_->l.ard_tails);
     p_->ard_tail_size = p_->l.ard_tail_size;
+    p_->splices = std::move(p_->l.splices);
+    p_->splices_by_file.clear();
+    if (ok) {
+        for (size_t k = 0; k < p_->splices.size(); ++k) {
+            const Splice& sp = p_->splices[k];
+            auto f = p_->l.by_path.find(sp.archive_path);
+            if (f == p_->l.by_path.end()) {
+                NXLOG_W("mods", "mods: %s: splice target %s is not in the romfs: skipped", sp.owner.c_str(), sp.archive_path.c_str());
+                continue;
+            }
+            const uint64_t fsz = p_->l.files[f->second].size;
+            if (sp.off > fsz || sp.data.size() > fsz - sp.off) {
+                NXLOG_W("mods", "mods: %s: splice at %s+0x%llx runs past the file: skipped", sp.owner.c_str(),
+                        sp.archive_path.c_str(), static_cast<unsigned long long>(sp.off));
+                continue;
+            }
+            p_->splices_by_file[f->second].push_back(k);
+        }
+    }
     p_->ard_index = static_cast<size_t>(-1);
     p_->ard_real_size = 0;
     {
@@ -1151,8 +1238,12 @@ bool RomfsImage::read(uint64_t offset, void* dst, uint64_t len) const {
                         advance = false;
                     }
                 }
-                if (g.file == p_->ard_index && !p_->ard_recs.empty() && p_->serve_ard(g.src + within, out, n)) break;
+                if (g.file == p_->ard_index && !p_->ard_recs.empty() && p_->serve_ard(g.src + within, out, n)) {
+                    p_->apply_splices(g.file, g.src + within, out, n);
+                    break;
+                }
                 if (!p_->read_host(g.file, g.src + within, out, n)) return false;
+                p_->apply_splices(g.file, g.src + within, out, n);
                 break;
         }
         out += n;

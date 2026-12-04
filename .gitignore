@@ -39,3 +39,7 @@ run/mods/
 *.nup
 *.nsp
 *.xci
+
+# Mod output generated from the user's own game (never commit)
+mods/*/.ard/
+mods/*/romfs/
