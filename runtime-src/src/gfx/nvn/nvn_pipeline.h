@@ -221,6 +221,9 @@ VkPipeline gpl_link(const GraphicsKey& key, const ProgLayout& layout, std::share
 // [nvn] gpl_async: a draw whose shader parts are not compiled yet gets no pipeline while frames are flowing (*pending = true: skip it and ask
 // again later); the parts compile on the background threads ahead of everything else. While the game loads (no present for 100 ms) the draw
 // builds them itself as before, so one-time renders of a loading screen are never lost.
+bool gpl_frames_flowing();                    // a present was seen in the last 100 ms (not loading)
+bool async_pipelines_active();               // [nvn] async_pipelines
+void async_pipelines_log();
 void gpl_note_presents(uint64_t presents);   // the replay, once per submission: when presents were last seen moving
 bool gpl_ab_whole();                                                 // measurement only ([nvn] gpl_ab): true in the windows that run the optimised pipelines
 void gpl_take_upgrade(VkPipeline& current, VkPipeline& alt, std::shared_ptr<PipeUpgrade>& up);   // render thread: swaps in the finished optimised pipeline (the old one is destroyed once the GPU is done with it)

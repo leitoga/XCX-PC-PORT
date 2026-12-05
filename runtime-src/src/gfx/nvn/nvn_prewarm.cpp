@@ -278,6 +278,7 @@ void saver_main() {
         if (now_tp >= next_summary) {
             next_summary += std::chrono::seconds(30);
             log_summary_locked();
+            async_pipelines_log();
         }
         // Save the pipeline cache periodically (every 30 s when dirty) rather than on every 2 s tick so the exclusive
         // vkGetPipelineCacheData lock does not stall in-flight shader compiles on the render thread during boot/area loads.

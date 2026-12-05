@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Pipeline layouts, shader modules and pipelines (see nvn_pipeline.h). Pipeline creation is synchronous on the render thread; a
+// Pipeline layouts, shader modules and pipelines (see nvn_pipeline.h). Pipelines nobody built ahead are built at their draw, in the
+// background while frames flow ([nvn] async_pipelines); a
 // VkPipelineCache persists between runs ([nvn] pipeline_cache, default "pipeline_cache.bin").
 #include "nvn_pipeline.h"
 
@@ -7,6 +8,9 @@
 #include <atomic>
 #include <cctype>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <functional>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -194,14 +198,21 @@ void ensure_gpl_cache() {
     g_gpl_cache_ready.store(true, std::memory_order_release);
 }
 
-void save_cache() {
+// wait_ms: how long to try for the cache (pipelines being built hold it shared, some for a minute on a cold driver cache). A writer that
+// waited on the lock would hold up every build behind it, so the save is skipped instead when the cache stays busy.
+void save_cache(int wait_ms = 300) {
     if (!g_cache_save_on.load(std::memory_order_relaxed) || g_cache_path.empty()) return;
     NXFT("pipe.cache.save");
     std::vector<char> data;
     size_t n = 0;
     std::string path;
     {
-        std::unique_lock<std::shared_mutex> lk(g_cache_rw_mu);
+        std::unique_lock<std::shared_mutex> lk(g_cache_rw_mu, std::defer_lock);
+        const auto until = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+        while (!lk.try_lock()) {
+            if (std::chrono::steady_clock::now() >= until) return;     // still dirty: the next save takes it
+            std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        }
         if (!g_cache || g_cache_path.empty() || !g_cache_save_on.load(std::memory_order_relaxed)) return;
         g_cache_dirty.store(false);
         g_new_since_save.store(0);
@@ -244,7 +255,7 @@ bool pipeline_cache_dirty() {
     if (!g_cache_dirty.load(std::memory_order_relaxed)) return false;
     return !g_cache_big.load(std::memory_order_relaxed) || g_new_since_save.load(std::memory_order_relaxed) >= 3000;
 }
-void pipeline_cache_save() { save_cache(); }
+void pipeline_cache_save() { save_cache(20); }
 // The write at the end of a session: skipped when the cache is the big one of a preparation and little was added.
 void pipeline_cache_flush() {
     if (!g_cache_big || g_new_since_save.load(std::memory_order_relaxed) >= 300) save_cache();
@@ -1225,6 +1236,10 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
     VkPipeline pipe = VK_NULL_HANDLE;
     const VkResult r = create_graphics_pipeline_tracked(vkdev(), g_cache, &gi, &pipe);
     const double ms_taken = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (ms_taken >= 150.0)
+        NXLOG_W(kTag, "slow graphics pipeline: %.0f ms (%s thread), vs %s fs %s gs %s%s%s", ms_taken, nxrt::hitch_on_render_thread() ? "render" : "background",
+                key.stage[0] ? key.stage[0]->hash.c_str() : "-", key.stage[1] ? key.stage[1]->hash.c_str() : "-", key.stage[2] ? key.stage[2]->hash.c_str() : "-",
+                key.xfb ? " xfb" : "", key.logic_op_enable ? " logic-op" : "");
     if (r != VK_SUCCESS) {
         NXLOG_E(kTag, "graphics pipeline failed (%d): vs %s fs %s, %u colour targets", static_cast<int>(r), key.stage[0] ? key.stage[0]->hash.c_str() : "-",
                 key.stage[1] ? key.stage[1]->hash.c_str() : "-", key.color_count);
@@ -1238,6 +1253,227 @@ VkPipeline build_graphics_pipeline(const GraphicsKey& key, const ProgLayout& lay
                 key.stage[1] ? key.stage[1]->hash.c_str() : "-");
     }
     return pipe;
+}
+
+// ---- Pipelines built off the render thread (XC3) ----------------------------------------------------------------------------------------
+// [nvn] async_pipelines (default on): while frames are flowing, a graphics pipeline that has to be built whole at its draw (stream-out,
+// no fragment shader, logic op ... everything gpl_link cannot link from parts) and a compute pipeline seen for the first time are built
+// on background threads; the draw / dispatch is skipped until it is ready (a few frames), instead of freezing the frame for hundreds of
+// milliseconds. While the game loads (no present for 100 ms) the render thread waits for the build, so one-time work is never lost.
+// [nvn] compute_prewarm (default on): every compute shader of the shader cache is built at boot with its shared layout, so the game's
+// dispatches take a finished pipeline.
+namespace {
+struct AsyncJob {
+    std::atomic<int> state{0};                   // 0 not done, 1 done
+    std::atomic<bool> claimed{false};            // a worker or the render thread took it: only that one builds it
+    std::atomic<bool> promoted{false};           // a boot job also put on the draw queue
+    VkPipeline pipe = VK_NULL_HANDLE;
+    std::function<VkPipeline()> build;
+    std::string what;                            // for the log
+    std::shared_ptr<PipeUpgrade> up;             // graphics: the bucket entry's upgrade, published when done
+};
+std::mutex g_async_mu;
+std::condition_variable g_async_cv, g_async_done_cv;
+std::deque<std::shared_ptr<AsyncJob>> g_async_q;        // draws and dispatches waiting: first
+std::deque<std::shared_ptr<AsyncJob>> g_async_boot_q;   // boot prewarm: only when the first queue is empty
+std::vector<std::thread> g_async_workers;
+bool g_async_stop = false;
+std::atomic<uint64_t> g_async_whole{0}, g_async_compute{0}, g_async_waited{0}, g_async_inline{0}, g_compute_prewarmed{0}, g_compute_prewarm_taken{0};
+std::atomic<uint64_t> g_async_ms_x10{0}, g_async_max_ms{0};
+std::map<std::pair<const ShaderInfo*, VkPipelineLayout>, std::shared_ptr<AsyncJob>> g_compute_pending;   // render thread
+std::unordered_map<const PipeUpgrade*, std::shared_ptr<AsyncJob>> g_gfx_pending;                         // render thread
+std::mutex g_cprew_mu;
+std::map<std::pair<std::string, VkPipelineLayout>, VkPipeline> g_compute_prewarm;                        // hash + layout -> boot build
+std::unordered_map<std::string, std::shared_ptr<AsyncJob>> g_cprew_jobs;                                // hash -> its boot job
+std::atomic<bool> g_cprew_ready{false};                                                                   // g_cprew_jobs is filled
+bool g_cprew_started = false;
+
+bool async_pipelines_on() {
+    static const bool on = config_get_bool("nvn", "async_pipelines", true);
+    return on;
+}
+
+// Whoever claims the job builds it (a worker, or the render thread when it cannot wait).
+void run_job(const std::shared_ptr<AsyncJob>& j) {
+    if (j->claimed.exchange(true)) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    j->pipe = j->build();
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    g_async_ms_x10.fetch_add(static_cast<uint64_t>(ms * 10));
+    if (ms >= 150.0) NXLOG_W(kTag, "slow pipeline build: %.0f ms, %s", ms, j->what.c_str());
+    uint64_t prev = g_async_max_ms.load();
+    while (ms > prev && !g_async_max_ms.compare_exchange_weak(prev, static_cast<uint64_t>(ms))) {}
+    if (j->up) {
+        j->up->pipe = j->pipe;
+        j->up->state.store(1, std::memory_order_release);
+    }
+    j->state.store(1, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> lk(g_async_mu);   // pairs with the waits on g_async_done_cv
+    }
+    g_async_done_cv.notify_all();
+}
+
+// boot: the one thread of the boot prewarm (some compute shaders take a minute on a cold driver cache); the others only serve draws and
+// dispatches, so those never queue behind a boot build.
+void async_worker_main(bool boot) {
+    log_set_thread_name(boot ? "nvn-async-boot" : "nvn-async-pipe");
+    set_compile_thread_priority();
+    for (;;) {
+        std::shared_ptr<AsyncJob> j;
+        {
+            std::unique_lock<std::mutex> lk(g_async_mu);
+            auto& q = boot ? g_async_boot_q : g_async_q;
+            g_async_cv.wait(lk, [&] { return g_async_stop || !q.empty(); });
+            if (g_async_stop) return;
+            j = std::move(q.front());
+            q.pop_front();
+        }
+        run_job(j);
+    }
+}
+
+bool async_queue(const std::shared_ptr<AsyncJob>& j, bool boot) {
+    std::lock_guard<std::mutex> lk(g_async_mu);
+    if (g_async_stop) return false;
+    if (g_async_workers.empty()) {
+        const int64_t n = std::clamp<int64_t>(config_get_int("nvn", "async_pipeline_threads", 3), 1, 8);
+        for (int64_t i = 0; i < n; ++i) g_async_workers.emplace_back(async_worker_main, false);
+        g_async_workers.emplace_back(async_worker_main, true);
+    }
+    (boot ? g_async_boot_q : g_async_q).push_back(j);
+    g_async_cv.notify_all();
+    return true;
+}
+
+// Render thread, while the game loads: the result is needed now. Not started yet: built here, as before; being built: waited for.
+void async_need(const std::shared_ptr<AsyncJob>& j) {
+    if (j->state.load(std::memory_order_acquire) != 0) return;
+    if (!j->claimed.load()) {
+        ++g_async_inline;
+        run_job(j);
+    }
+    if (j->state.load(std::memory_order_acquire) != 0) return;
+    ++g_async_waited;
+    std::unique_lock<std::mutex> lk(g_async_mu);
+    while (j->state.load(std::memory_order_acquire) == 0 && !g_async_stop) g_async_done_cv.wait_for(lk, std::chrono::milliseconds(5));
+}
+
+void async_stop() {
+    std::vector<std::thread> w;
+    {
+        std::lock_guard<std::mutex> lk(g_async_mu);
+        g_async_stop = true;
+        g_async_q.clear();
+        g_async_boot_q.clear();
+        w.swap(g_async_workers);
+    }
+    g_async_cv.notify_all();
+    g_async_done_cv.notify_all();
+    for (auto& t : w) t.join();
+}
+
+VkPipeline build_compute_pipeline(const ShaderInfo* cs, VkPipelineLayout layout) {
+    VkShaderModule m = shader_module(cs);
+    if (!m) return VK_NULL_HANDLE;
+    VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, ubo_robustness()};
+    ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, ubo_robustness()};
+    ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+    ci.stage.module = m;
+    ci.stage.pName = "main";
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size{};
+    configure_guest_subgroup(ci.stage, subgroup_size);
+    ci.layout = layout;
+    VkPipeline pipe = VK_NULL_HANDLE;
+    const auto t0 = std::chrono::steady_clock::now();
+    const VkResult cr = create_compute_pipeline_tracked(vkdev(), g_cache, &ci, &pipe);
+    if (cr != VK_SUCCESS) {
+        NXLOG_E(kTag, "compute pipeline failed for %s", cs->hash.c_str());
+        return VK_NULL_HANDLE;
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    if (ms >= 150.0) NXLOG_W(kTag, "slow compute pipeline: %.0f ms (%s thread), cs %s", ms, nxrt::hitch_on_render_thread() ? "render" : "background", cs->hash.c_str());
+    counters().pipelines_created.fetch_add(1);
+    g_pipes_created.add(1);
+    g_cache_dirty.store(true, std::memory_order_relaxed);
+    if (ms >= 2.0) g_new_since_save.fetch_add(1, std::memory_order_relaxed);
+    return pipe;
+}
+
+// Boot: every compute shader the shader cache knows (results.tsv, stage compute, ok) is built with the layout the game's program gets.
+void compute_prewarm_start() {
+    {
+        std::lock_guard<std::mutex> lk(g_cprew_mu);
+        if (g_cprew_started) return;
+        g_cprew_started = true;
+    }
+    if (!config_get_bool("nvn", "compute_prewarm", true) || !shader_cache().is_open()) return;
+    std::ifstream f(shader_cache().dir() + "/results.tsv");
+    if (!f) return;
+    std::vector<std::string> hashes;
+    std::string line;
+    while (std::getline(f, line)) {
+        // hash \t group \t stage \t stages_using \t status ...
+        std::vector<std::string> col;
+        size_t a = 0;
+        for (int i = 0; i < 5; ++i) {
+            const size_t b = line.find('\t', a);
+            col.push_back(line.substr(a, b == std::string::npos ? std::string::npos : b - a));
+            if (b == std::string::npos) break;
+            a = b + 1;
+        }
+        if (col.size() >= 5 && col[2] == "compute" && col[4] == "ok") hashes.push_back(col[0]);
+    }
+    size_t queued = 0;
+    for (const std::string& h : hashes) {
+        auto j = std::make_shared<AsyncJob>();
+        j->what = "compute (boot) " + h;
+        j->build = [h]() -> VkPipeline {
+            const ShaderInfo* cs = shader_cache().load_stub(h);
+            if (!cs) return VK_NULL_HANDLE;
+            const ShaderInfo* st6[6] = {nullptr, nullptr, nullptr, nullptr, nullptr, cs};
+            const ProgLayout* pl = prog_layout(st6);
+            if (!pl || !pl->layout) return VK_NULL_HANDLE;
+            VkPipeline p = build_compute_pipeline(cs, pl->layout);
+            if (!p) return VK_NULL_HANDLE;
+            ++g_compute_prewarmed;
+            std::lock_guard<std::mutex> lk(g_cprew_mu);
+            auto& slot = g_compute_prewarm[{h, pl->layout}];
+            if (slot) vkDestroyPipeline(vkdev(), p, nullptr);
+            else slot = p;
+            return VK_NULL_HANDLE;
+        };
+        {
+            std::lock_guard<std::mutex> lk(g_cprew_mu);
+            g_cprew_jobs[h] = j;
+        }
+        if (async_queue(j, true)) ++queued;
+    }
+    g_cprew_ready.store(true, std::memory_order_release);
+    NXLOG_I(kTag, "compute prewarm: %zu compute shaders of the shader cache queued for background builds", queued);
+}
+
+VkPipeline compute_prewarm_take(const ShaderInfo* cs, VkPipelineLayout layout) {
+    std::lock_guard<std::mutex> lk(g_cprew_mu);
+    auto it = g_compute_prewarm.find({cs->hash, layout});
+    if (it == g_compute_prewarm.end() || !it->second) return VK_NULL_HANDLE;
+    VkPipeline p = it->second;
+    g_compute_prewarm.erase(it);
+    ++g_compute_prewarm_taken;
+    return p;
+}
+}  // namespace
+
+bool async_pipelines_active() { return async_pipelines_on(); }
+
+void async_pipelines_log() {
+    NXLOG_I(kTag, "async pipelines: %llu graphics built whole in the background, %llu compute in the background, %.0f ms of builds (longest %llu ms), "
+                  "while loading %llu built on the render thread and %llu waited for; compute prewarm: %llu built at boot, %llu taken by dispatches",
+            static_cast<unsigned long long>(g_async_whole.load()), static_cast<unsigned long long>(g_async_compute.load()),
+            g_async_ms_x10.load() / 10.0, static_cast<unsigned long long>(g_async_max_ms.load()),
+            static_cast<unsigned long long>(g_async_inline.load()), static_cast<unsigned long long>(g_async_waited.load()),
+            static_cast<unsigned long long>(g_compute_prewarmed.load()),
+            static_cast<unsigned long long>(g_compute_prewarm_taken.load()));
 }
 
 VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
@@ -1255,6 +1491,12 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
     for (auto& e : bucket)
         if (e.first == key) {
             counters().pipeline_cache_hits.fetch_add(1, std::memory_order_relaxed);
+            if (e.up && !e.second && e.up->state.load(std::memory_order_acquire) == 0 && !gpl_frames_flowing()) {
+                // built in the background and the game is loading: build or wait for it here, like a build at the draw would
+                auto pj = g_gfx_pending.find(e.up.get());
+                if (pj != g_gfx_pending.end()) async_need(pj->second);
+            }
+            if (e.up && e.up->state.load(std::memory_order_acquire) != 0) g_gfx_pending.erase(e.up.get());
             if (e.up && e.up->state.load(std::memory_order_acquire) != 0) {
                 gpl_take_upgrade(e.second, e.alt, e.up);
                 ++g_gfx_fast_gen;
@@ -1299,6 +1541,21 @@ VkPipeline graphics_pipeline(const GraphicsKey& key, const ProgLayout& layout) {
         bucket.push_back({key, VK_NULL_HANDLE, VK_NULL_HANDLE, up});
         return VK_NULL_HANDLE;
     }
+    if (!up && async_pipelines_on() && gpl_frames_flowing()) {
+        auto j = std::make_shared<AsyncJob>();
+        j->up = std::make_shared<PipeUpgrade>();
+        const GraphicsKey kc = key;
+        const ProgLayout* pl = &layout;              // layouts live as long as the back end
+        j->build = [kc, pl]() { return build_graphics_pipeline(kc, *pl); };
+        j->what = std::string("graphics vs ") + (key.stage[0] ? key.stage[0]->hash : "-") + " fs " + (key.stage[1] ? key.stage[1]->hash : "-") +
+                  " gs " + (key.stage[2] ? key.stage[2]->hash : "-") + (key.xfb ? " xfb" : "") + (key.logic_op_enable ? " logic-op" : "");
+        if (async_queue(j, false)) {
+            ++g_async_whole;
+            g_gfx_pending[j->up.get()] = j;
+            bucket.push_back({key, VK_NULL_HANDLE, VK_NULL_HANDLE, j->up});   // the draws skip it until the lookup above swaps the build in
+            return VK_NULL_HANDLE;
+        }
+    }
     NXFT("pipe.create");
     pipe = build_graphics_pipeline(key, layout);
     if (pipe) {
@@ -1313,32 +1570,55 @@ VkPipeline compute_pipeline(const ShaderInfo* cs, const ProgLayout& layout) {
     ensure_cache();
     const auto k = std::make_pair(cs, layout.layout);
     auto it = g_compute.find(k);
-    if (it != g_compute.end()) return it->second;
-    VkShaderModule m = shader_module(cs);
-    VkPipeline pipe = VK_NULL_HANDLE;
-    if (m) {
-        VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, ubo_robustness()};
-        ci.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, ubo_robustness()};
-        ci.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        ci.stage.module = m;
-        ci.stage.pName = "main";
-        VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroup_size{};
-        configure_guest_subgroup(ci.stage, subgroup_size);
-        ci.layout = layout.layout;
-        const VkResult cr = create_compute_pipeline_tracked(vkdev(), g_cache, &ci, &pipe);
-        if (cr != VK_SUCCESS) {
-            NXLOG_E(kTag, "compute pipeline failed for %s", cs->hash.c_str());
-            pipe = VK_NULL_HANDLE;
-        } else {
-            counters().pipelines_created.fetch_add(1);
-            ++g_pipeline_count;
-            g_pipes_created.add(1);
-            g_cache_dirty.store(true, std::memory_order_relaxed);
-    g_new_since_save.fetch_add(1, std::memory_order_relaxed);
+    if (it != g_compute.end()) {
+        if (it->second) return it->second;
+        auto pj = g_compute_pending.find(k);
+        if (pj == g_compute_pending.end()) return VK_NULL_HANDLE;       // the build failed
+        if (pj->second->state.load(std::memory_order_acquire) == 0) {
+            if (gpl_frames_flowing()) return VK_NULL_HANDLE;            // still building: the dispatch is skipped
+            async_need(pj->second);
+        }
+        it->second = pj->second->pipe;
+        g_compute_pending.erase(pj);
+        if (it->second) ++g_pipeline_count;
+        return it->second;
+    }
+    compute_prewarm_start();
+    std::shared_ptr<AsyncJob> boot_job;
+    if (g_cprew_ready.load(std::memory_order_acquire)) {
+        std::lock_guard<std::mutex> lk(g_cprew_mu);
+        auto bj = g_cprew_jobs.find(cs->hash);
+        if (bj != g_cprew_jobs.end()) boot_job = bj->second;
+    }
+    if (boot_job && boot_job->state.load(std::memory_order_acquire) == 0) {
+        if (async_pipelines_on() && gpl_frames_flowing()) {
+            // the boot prewarm has it: not started yet, it moves to the draw queue (whoever claims it first builds it); the dispatch is skipped
+            if (!boot_job->claimed.load() && !boot_job->promoted.exchange(true)) async_queue(boot_job, false);
+            return VK_NULL_HANDLE;
+        }
+        async_need(boot_job);
+    }
+    g_compute_keys.add(1);
+    if (VkPipeline p = compute_prewarm_take(cs, layout.layout)) {
+        ++g_pipeline_count;
+        g_compute[k] = p;
+        return p;
+    }
+    if (async_pipelines_on() && gpl_frames_flowing()) {
+        auto job = std::make_shared<AsyncJob>();
+        const VkPipelineLayout pl = layout.layout;
+        job->build = [cs, pl]() { return build_compute_pipeline(cs, pl); };
+        job->what = "compute " + cs->hash;
+        if (async_queue(job, false)) {
+            ++g_async_compute;
+            g_compute[k] = VK_NULL_HANDLE;
+            g_compute_pending[k] = job;
+            return VK_NULL_HANDLE;
         }
     }
+    VkPipeline pipe = build_compute_pipeline(cs, layout.layout);
+    if (pipe) ++g_pipeline_count;
     g_compute[k] = pipe;                         // new key: the lookup above missed
-    g_compute_keys.add(1);
     return pipe;
 }
 
@@ -2036,6 +2316,8 @@ void pipeline_hot_shader_changed(const ShaderInfo* s) {
         if (bucket.empty()) it = g_gfx.erase(it);
         else ++it;
     }
+    for (auto it = g_compute_pending.begin(); it != g_compute_pending.end();)
+        it = it->first.first == s ? g_compute_pending.erase(it) : std::next(it);
     for (auto it = g_compute.begin(); it != g_compute.end();) {
         if (it->first.first != s) {
             ++it;
@@ -2063,6 +2345,8 @@ void pipeline_shutdown() {
     g_layout_gen.fetch_add(1, std::memory_order_relaxed);
     VkDevice d = vkdev();
     prewarm_shutdown();
+    async_stop();
+    async_pipelines_log();
     gpl_stop();
     if (!g_cache_big || g_new_since_save.load() >= 300) save_cache();
     for (auto& [h, bucket] : g_gfx)
@@ -2077,6 +2361,16 @@ void pipeline_shutdown() {
     for (auto& [k, p] : g_compute)
         if (p) vkDestroyPipeline(d, p, nullptr);
     g_compute.clear();
+    for (auto& [k, j] : g_compute_pending)
+        if (j->state.load() == 1 && j->pipe) vkDestroyPipeline(d, j->pipe, nullptr);
+    g_compute_pending.clear();
+    g_gfx_pending.clear();
+    {
+        std::lock_guard<std::mutex> lk(g_cprew_mu);
+        for (auto& [k, p] : g_compute_prewarm)
+            if (p) vkDestroyPipeline(d, p, nullptr);
+        g_compute_prewarm.clear();
+    }
     g_compute_keys.sub(g_compute_keys.get());
     g_layouts.clear();
     for (auto& [k, l] : g_shared_layouts) {          // the handles in g_layouts were copies of these
