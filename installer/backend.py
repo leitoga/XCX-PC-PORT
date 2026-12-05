@@ -24,7 +24,7 @@ import managers as MGR
 
 IS_XC2 = False
 
-APP_VERSION = "1.0.3"
+APP_VERSION = "1.0.4"
 GITHUB_REPO = "leitoga/XCX-PC-PORT"
 GITHUB_LATEST_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
@@ -1343,6 +1343,58 @@ def install_shortcut_icon(fallback):
         return str(fallback)
 
 
+def refresh_runtime_libs():
+    """After an AppImage update: bring the install's prebuilt runtime libraries up to date and relink the game once.
+
+    The installer only stages build/runtime-ngx into a new install, and reuses the linked binary afterwards, so a
+    runtime fix shipped in a newer AppImage would otherwise never reach an existing install."""
+    if os.name == "nt" or BUNDLE_ROOT.resolve() == PORT_ROOT.resolve():
+        return True, ""
+    src_dir = BUNDLE_ROOT / "build" / "runtime-ngx"
+    dst_dir = PORT_ROOT / "build" / "runtime-ngx"
+    link = PORT_ROOT / "scripts" / "link.sh"
+    if not src_dir.is_dir() or not dst_dir.is_dir() or not link.exists():
+        return True, ""
+
+    def digest(p):
+        h = hashlib.sha256()
+        with open(p, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+
+    changed = []
+    for s in sorted(src_dir.glob("libnxrt*.a")):
+        d = dst_dir / s.name
+        if not d.exists() or d.stat().st_size != s.stat().st_size or digest(d) != digest(s):
+            changed.append((s, d))
+    if not changed:
+        return True, ""
+    saved = []
+    for s, d in changed:
+        if d.exists():
+            bak = d.with_name(d.name + ".prev")
+            shutil.copy2(d, bak)
+            saved.append((bak, d))
+        shutil.copy2(s, d)
+    log_path = PORT_ROOT / "run" / "runtime_update.log"
+    with open(log_path, "w", encoding="utf-8") as out:
+        out.write("Updated runtime libraries: " + ", ".join(s.name for s, _ in changed) + "\n")
+        out.flush()
+        rc = subprocess.call(["bash", str(link)], cwd=str(PORT_ROOT), stdout=out, stderr=subprocess.STDOUT)
+    if rc != 0:
+        for bak, d in saved:
+            os.replace(bak, d)
+        with open(log_path, "a", encoding="utf-8") as out:
+            out.write("\nLink failed; restored the previous runtime libraries.\n")
+            out.flush()
+            subprocess.call(["bash", str(link)], cwd=str(PORT_ROOT), stdout=out, stderr=subprocess.STDOUT)
+        return False, f"Relinking with the updated runtime failed (see {log_path})."
+    for bak, _ in saved:
+        bak.unlink(missing_ok=True)
+    return True, f"Updated {len(changed)} runtime libraries and relinked."
+
+
 def create_desktop_shortcut():
     if os.name == "nt":
         desktop = Path.home() / "Desktop"
@@ -1479,6 +1531,9 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             jugar = PORT_ROOT / "run" / "jugar.sh"
             if not jugar.exists():
                 return self._send_json({"ok": False, "error": "run/jugar.sh not found"}, 404)
+            ok_rt, rt_msg = refresh_runtime_libs()
+            if not ok_rt:
+                return self._send_json({"ok": False, "error": rt_msg}, 500)
             subprocess.Popen(["bash", str(jugar)], cwd=str(PORT_ROOT / "run"), start_new_session=True)
             return self._send_json({"ok": True})
         if p == "/api/shortcut":
