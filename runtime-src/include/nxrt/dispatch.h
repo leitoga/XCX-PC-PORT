@@ -46,6 +46,13 @@ enum : uint32_t { kHostCbCmdMem = 1u << 0 };              // NVN command-memory 
 uint32_t host_callback_flags();
 void host_callback_restore(uint32_t flags);
 
+// ---- [diag] hle_profile = 1: time spent inside HLE handlers (NVN entry points, services), per guest thread ------------------
+// Off by default (one relaxed load per HLE call). When on, every fast-path HLE call is timed with rdtsc (exclusive of nested HLE
+// calls) into a per-thread table; hle_profile_report() logs, since its previous call, each thread's HLE time per frame and the
+// most expensive entry points of the busiest threads. The presenting thread calls it from its 10 s nvn.gprof window.
+bool hle_profile_on();
+void hle_profile_report(double frames);
+
 // ---- the dispatch entry used by the ABI (abi_glue.cpp defines call_indirect / guest_trap on top of it) ----------------------
 // Runs the lifted function or HLE thunk at `addr` on `c`; an unknown target is a guest trap (GUEST TRAP report, exception
 // 0xE0000001, handled by the crash handler).

@@ -58,6 +58,8 @@ const I18N = {
     shader_cache: "Caché de Shaders SPIR-V validados",
     desktop_shortcut: "Acceso directo en el menú (.desktop)",
     create_shortcut: "Crear Acceso",
+    regen_shaders: "Regenerar shaders",
+    regen_shaders_btn: "Regenerar",
     in_game_menu: "Menú de opciones dentro del juego",
     sec_avatar: "Personalización de Personajes (Busto y Glúteos)",
     avatar_bust: "Busto del Avatar",
@@ -106,6 +108,7 @@ const I18N = {
       desc_launch_status: ["Estado del Port", "Indica si el dump, el ejecutable xcx_boot y los shaders están listos para jugar."],
       desc_shaders: ["Caché SPIR-V", "9,351 shaders pre-traducidos y validados con spirv-val para evitar tirones durante el juego."],
       desc_shortcut: ["Acceso directo", "Agrega Xenoblade Chronicles X (Switch 2 Port) al menú de aplicaciones de Linux con el emblema oficial."],
+      desc_regen_shaders: ["Regenerar shaders", "Borra los shaders instalados y los cachés armados con ellos (paquete de precarga y caché de pipelines) y vuelve a copiar los del AppImage. Sirve después de cambios en los shaders. El próximo arranque tarda más mientras se vuelve a armar todo."],
       desc_controls_tip: ["Menú en juego", "Presioná ESC en teclado o Minus + Plus en el mando para abrir el menú en vivo."]
     }
   },
@@ -166,6 +169,8 @@ const I18N = {
     shader_cache: "Pre-validated SPIR-V Shader Cache",
     desktop_shortcut: "Application Menu Shortcut (.desktop)",
     create_shortcut: "Create Shortcut",
+    regen_shaders: "Regenerate Shaders",
+    regen_shaders_btn: "Regenerate",
     in_game_menu: "In-Game Port Settings Menu",
     sec_avatar: "Character Customization (Bust & Glutes)",
     avatar_bust: "Avatar Bust Size",
@@ -214,6 +219,7 @@ const I18N = {
       desc_launch_status: ["Installation Status", "Shows whether your dump, xcx_boot binary, and shaders are ready to play."],
       desc_shaders: ["SPIR-V Cache", "9,351 pre-translated and spirv-val verified shaders for stutter-free exploration."],
       desc_shortcut: ["Desktop Shortcut", "Adds Xenoblade Chronicles X (Switch 2 Port) to your Linux application menu."],
+      desc_regen_shaders: ["Regenerate Shaders", "Deletes the installed shaders and the caches built from them (preload pack and pipeline cache) and copies the AppImage's shaders again. Use it after shader changes. The next start takes longer while everything is rebuilt."],
       desc_controls_tip: ["In-Game Menu", "Press ESC on keyboard or Minus + Plus on gamepad to open the live settings menu."]
     }
   }
@@ -420,6 +426,35 @@ document.getElementById("btn-shortcut").addEventListener("click", async () => {
   const res = await api("/api/shortcut", "POST");
   if (res.ok) {
     document.getElementById("ftr-tip").textContent = `Shortcut created: ${res.path}`;
+  }
+});
+
+// Regenerate shaders: fresh copy of the AppImage's shaders, caches built from the old ones deleted
+document.getElementById("btn-regen-shaders").addEventListener("click", async () => {
+  const es = lang === "es";
+  const tip = document.getElementById("ftr-tip");
+  if (!confirm(es ? "¿Borrar los shaders instalados y sus cachés y volver a copiarlos del AppImage? El próximo arranque va a tardar más."
+                  : "Delete the installed shaders and their caches and copy them again from the AppImage? The next start will take longer.")) return;
+  const btn = document.getElementById("btn-regen-shaders");
+  btn.disabled = true;
+  tip.textContent = es ? "Regenerando shaders..." : "Regenerating shaders...";
+  try {
+    const res = await api("/api/regen_shaders", "POST");
+    if (res.ok) {
+      tip.textContent = es ? `Shaders regenerados: ${res.shaders} listos, ${res.freed_mb} MB de cachés viejos borrados.`
+                           : `Shaders regenerated: ${res.shaders} ready, ${res.freed_mb} MB of old caches deleted.`;
+    } else {
+      const msg = {
+        game_running: es ? "Cerrá el juego antes de regenerar los shaders." : "Close the game before regenerating shaders.",
+        busy: es ? "Ya se están regenerando los shaders." : "Shaders are already being regenerated.",
+        no_bundled_shaders: es ? "Este AppImage no trae shaders para copiar." : "This AppImage carries no shaders to copy.",
+      }[res.error];
+      tip.textContent = msg || res.error || "Error";
+    }
+  } catch (e) {
+    tip.textContent = String(e);
+  } finally {
+    btn.disabled = false;
   }
 });
 

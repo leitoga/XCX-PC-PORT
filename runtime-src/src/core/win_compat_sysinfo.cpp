@@ -15,11 +15,13 @@
 #include <cstring>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -123,9 +125,78 @@ struct ProcBlock {
     size_t size() const { return kProcHeader + threads.size() * sizeof(NtThread) + (name.size() + 1) * sizeof(wchar_t); }
 };
 
+// Our own threads' /proc/<pid>/task/<tid>/stat, parsed without iostreams: state, utime, stime (clock ticks).
+bool fast_task_stat(const char* path, char* state, uint64_t* utime, uint64_t* stime) {
+    const int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    char buf[1024];
+    const ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0) return false;
+    buf[n] = 0;
+    const char* q = std::strrchr(buf, ')');
+    if (!q) return false;
+    q++;
+    while (*q == ' ') q++;
+    *state = *q;                        // field 3; utime and stime are fields 14 and 15 (11 and 12 after the state)
+    for (int f = 0; f < 11 && *q; f++) {
+        while (*q && *q != ' ') q++;
+        while (*q == ' ') q++;
+    }
+    char* end = nullptr;
+    *utime = std::strtoull(q, &end, 10);
+    if (!end || end == q) return false;
+    *stime = std::strtoull(end, nullptr, 10);
+    return true;
+}
+
 std::vector<ProcBlock> snapshot_processes() {
+    // The starvation guard asks 20 times a second. Our own threads are read every time (fast parse; the context-switch counts
+    // are only read on Windows' model, Linux decides from CPU time). The other processes only feed the guard's diagnostic
+    // line, so they are refreshed at most once a second and reused in between: reading every process of the system 20 times a
+    // second through iostreams kept the guard at ~20 % of a core.
+    static std::mutex mu;
+    std::lock_guard<std::mutex> lk(mu);
+    static std::vector<ProcBlock> others;
+    static long long others_ns = 0;
+    const long long now = now_ns_mono();
+    const bool refresh_others = others.empty() || now - others_ns >= 1000000000ll;
+    if (refresh_others) { others.clear(); others_ns = now; }
     std::vector<ProcBlock> out;
+    {
+        const int pid = (int)getpid();
+        ProcBlock pb;
+        pb.pid = pid;
+        char p[64];
+        for (int tid : task_tids(pid)) {
+            std::snprintf(p, sizeof p, "/proc/%d/task/%d/stat", pid, tid);
+            NtThread t {};
+            char state = 0;
+            uint64_t ut = 0, stt = 0;
+            if (fast_task_stat(p, &state, &ut, &stt)) {
+                t.user_time.QuadPart = (LONGLONG)ut * 100000;
+                t.kernel_time.QuadPart = (LONGLONG)stt * 100000;
+                pb.user_100ns += (uint64_t)t.user_time.QuadPart;
+                pb.kernel_100ns += (uint64_t)t.kernel_time.QuadPart;
+                t.priority = t.base_priority = 9;
+                t.thread_state = state == 'R' ? 1 /*Ready*/ : state == 'D' ? 3 /*Standby*/ : 2 /*Wait*/;
+            }
+            t.unique_process = reinterpret_cast<PVOID>((uintptr_t)pid);
+            t.unique_thread = reinterpret_cast<PVOID>((uintptr_t)tid);
+            pb.threads.push_back(t);
+        }
+        static std::wstring my_name;
+        if (my_name.empty())
+            for (char ch : read_comm(pid)) my_name.push_back((wchar_t)(unsigned char)ch);
+        pb.name = my_name;
+        out.push_back(std::move(pb));
+    }
+    if (!refresh_others) {
+        out.insert(out.end(), others.begin(), others.end());
+        return out;
+    }
     for (int pid : all_pids()) {
+        if (pid == (int)getpid()) continue;
         ProcBlock pb;
         pb.pid = pid;
         const bool mine = pid == (int)getpid();
@@ -161,6 +232,7 @@ std::vector<ProcBlock> snapshot_processes() {
         }
         std::string comm = read_comm(pid);
         for (char ch : comm) pb.name.push_back((wchar_t)(unsigned char)ch);   // comm is ASCII in practice; wchar_t is UTF-32 here
+        others.push_back(pb);
         out.push_back(std::move(pb));
     }
     return out;

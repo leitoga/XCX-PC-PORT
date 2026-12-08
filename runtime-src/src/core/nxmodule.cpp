@@ -29,10 +29,17 @@ namespace {
 
 constexpr uint32_t kMaxModules = 1u << (32 - 20);   // NX_IMPORT_ID keeps the module index in the top 12 bits
 
+struct FastImport {
+    std::atomic<GuestFn> fn{nullptr};
+    const char* name = nullptr;
+};
+
 struct Entry {
     const NxModule* nx = nullptr;
     Module* image = nullptr;
     std::unique_ptr<std::atomic<uint64_t>[]> cache;   // per DynSym: resolved target, 0 = not resolved yet
+    std::unique_ptr<FastImport[]> fns;                // per DynSym: cache-line-packed (fn, name) for host_import fast path
+    std::atomic<uint32_t> fns_gen{0};                 // g_fns_gen when fns was last valid
     size_t ncache = 0;
 };
 
@@ -43,6 +50,7 @@ std::atomic<Entry*> g_list[kMaxListed];               // the same, for lock-free
 std::atomic<size_t> g_count{0};
 std::atomic<Entry*> g_by_index[kMaxModules];
 std::atomic<uint64_t> g_import_calls{0};
+std::atomic<uint32_t> g_fns_gen{1};                    // bumped when a lifted function is replaced: every Entry::fns is stale
 std::mutex g_type_lock;                               // resolved imported typeinfo slots (ABI 3 NxEh.type_syms), keyed by slot address
 std::unordered_map<const uint64_t*, uint64_t> g_type_cache;
 
@@ -66,6 +74,7 @@ void invalidate_caches_locked() {
     for (size_t k = 0; k < g_count.load(); k++) {
         Entry* e = g_list[k].load();
         for (size_t i = 0; i < e->ncache; i++) e->cache[i].store(0, std::memory_order_relaxed);
+        for (size_t i = 0; i < e->ncache; i++) e->fns[i].fn.store(nullptr, std::memory_order_relaxed);
     }
     std::lock_guard<std::mutex> lk(g_type_lock);
     g_type_cache.clear();
@@ -148,6 +157,9 @@ RegResult nxmodule_register(Module* image, const NxModule* nx, uint32_t abi_vers
     e->image = image;
     e->ncache = static_cast<size_t>(nx->nsyms);
     e->cache = std::make_unique<std::atomic<uint64_t>[]>(e->ncache ? e->ncache : 1);
+    e->fns = std::make_unique<FastImport[]>(e->ncache ? e->ncache : 1);
+    for (size_t i = 0; i < e->ncache; ++i) e->fns[i].name = nx->syms[i].name;
+    e->fns_gen.store(g_fns_gen.load());
     g_by_index[nx->index].store(e.get(), std::memory_order_release);
     size_t n = g_count.load();
     g_list[n].store(e.get(), std::memory_order_release);
@@ -255,6 +267,54 @@ uint64_t import_resolve(uint32_t import_id) {
     return target;
 }
 
+GuestFn import_fn(uint32_t import_id, const char** name) {
+    Entry* e = by_index(NX_IMPORT_MODULE(import_id));
+    const uint32_t sym = NX_IMPORT_SYM(import_id);
+    if (__builtin_expect(!e || sym >= e->ncache, 0)) return nullptr;
+    const FastImport& fi = e->fns[sym];
+    GuestFn f = fi.fn.load(std::memory_order_acquire);
+    if (__builtin_expect(!f || e->fns_gen.load(std::memory_order_relaxed) != g_fns_gen.load(std::memory_order_relaxed), 0)) return nullptr;
+    *name = fi.name;
+    return f;
+}
+
+bool import_fast_call(Ctx* c, uint32_t import_id) {
+    Entry* e = by_index(NX_IMPORT_MODULE(import_id));
+    const uint32_t sym = NX_IMPORT_SYM(import_id);
+    if (__builtin_expect(!e || sym >= e->ncache, 0)) return false;
+    const FastImport& fi = e->fns[sym];
+    GuestFn f = fi.fn.load(std::memory_order_acquire);
+    if (__builtin_expect(!f || e->fns_gen.load(std::memory_order_relaxed) != g_fns_gen.load(std::memory_order_relaxed), 0)) return false;
+    static thread_local uint32_t n = 0;
+    if (__builtin_expect(++n == 4096, 0)) { g_import_calls.fetch_add(n, std::memory_order_relaxed); n = 0; }
+    const char* saved_name = c->in_import;
+    const uint64_t saved_from = c->import_from;
+    c->in_import = fi.name;
+    c->import_from = c->x[30] - 4;
+    f(c);
+    c->in_import = saved_name;
+    c->import_from = saved_from;
+    return true;
+}
+
+void import_fn_fill(uint32_t import_id, uint64_t target) {
+    Entry* e = by_index(NX_IMPORT_MODULE(import_id));
+    const uint32_t sym = NX_IMPORT_SYM(import_id);
+    if (!e || sym >= e->ncache || !target || hle_is_thunk(target) || !e->nx->syms[sym].name) return;
+    const uint32_t gen = g_fns_gen.load(std::memory_order_acquire);
+    if (e->fns_gen.load(std::memory_order_acquire) != gen) {
+        std::lock_guard<std::mutex> lk(g_lock);
+        if (e->fns_gen.load() != gen) {
+            for (size_t i = 0; i < e->ncache; i++) e->fns[i].fn.store(nullptr, std::memory_order_relaxed);
+            e->fns_gen.store(gen, std::memory_order_release);
+        }
+    }
+    const GuestFn fn = fn_lookup(target);
+    if (fn && g_fns_gen.load(std::memory_order_acquire) == gen) e->fns[sym].fn.store(fn, std::memory_order_release);
+}
+
+void import_fns_invalidate() { g_fns_gen.fetch_add(1, std::memory_order_acq_rel); }
+
 void import_cache_invalidate() {
     std::lock_guard<std::mutex> lk(g_lock);
     invalidate_caches_locked();
@@ -263,7 +323,12 @@ void import_cache_invalidate() {
 uint64_t import_calls() { return g_import_calls.load(std::memory_order_relaxed); }
 
 namespace detail {
-void count_import() { g_import_calls.fetch_add(1, std::memory_order_relaxed); }
+// Per-thread count added to the shared one every 4096 calls: one shared atomic add per import made the cores fight over its
+// cache line (several percent of the game threads' time in XC3 NS2).
+void count_import() {
+    static thread_local uint32_t n = 0;
+    if (++n == 4096) { g_import_calls.fetch_add(n, std::memory_order_relaxed); n = 0; }
+}
 }  // namespace detail
 
 }  // namespace nxrt

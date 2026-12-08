@@ -13,6 +13,7 @@
 #include "nxrt/memory.h"   // kAliasBase/kAliasSize, kSysResBase/kKernelBase: the windows this table owns outright
 
 #include <algorithm>
+#include <bit>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -245,6 +246,18 @@ WWRecord* ww_record_for(uintptr_t addr) {
     if (addr >= it->second.base && addr < it->second.base + it->second.size) return &it->second;
     return nullptr;
 }
+
+// ww_record_for for a walk over consecutive region rows: the rows of one reservation share alloc_base, so the map is searched
+// once per reservation instead of once per row (the rows split per granule as pages are armed; the lookups were ~11 % of the
+// frame-building guest thread in XC3). The records do not move while the region-table lock is held.
+struct WwRecordCache {
+    uintptr_t alloc_base = ~uintptr_t(0);
+    WWRecord* rec = nullptr;
+    WWRecord* get(uintptr_t ab) {
+        if (ab != alloc_base) { alloc_base = ab; rec = ww_record_for(ab); }
+        return rec;
+    }
+};
 
 // ---- kernel-side write tracking (Linux 6.7+: userfaultfd async write-protect + PAGEMAP_SCAN) ------------------------------
 // What Wine uses for GetWriteWatch. Write-watch reservations are registered for asynchronous write-protection: the CPU writes
@@ -635,6 +648,7 @@ void ww_rearm_locked(RegionTable& t, uintptr_t lo, uintptr_t hi) {
             uffd_lo = uffd_hi = 0;
         }
     };
+    WwRecordCache rc;
     for (; i < t.rows.size(); ++i) {
         Region& r = t.rows[i];
         if (r.base >= hi) break;
@@ -643,7 +657,7 @@ void ww_rearm_locked(RegionTable& t, uintptr_t lo, uintptr_t hi) {
             const uintptr_t rl = std::max(lo, r.base);
             const uintptr_t rh = std::min(hi, r.base + r.size);
             if (rl < rh) {
-                WWRecord* wr = ww_record_for(r.alloc_base);
+                WWRecord* wr = rc.get(r.alloc_base);
                 if (wr && wr->uffd) {
                     if (uffd_lo < uffd_hi && rl == uffd_hi) {
                         uffd_hi = rh;
@@ -682,12 +696,13 @@ void ww_sync_locked(RegionTable& t, uintptr_t lo, uintptr_t hi) {
             uffd_lo = uffd_hi = 0;
         }
     };
+    WwRecordCache rc;
     for (; i < t.rows.size(); ++i) {
         Region& r = t.rows[i];
         if (r.base >= hi) break;
         if (r.base + r.size <= lo) continue;
         if (!r.ww || !(r.state & MEM_COMMIT)) { flush_uffd(); continue; }
-        WWRecord* rec = ww_record_for(r.alloc_base);
+        WWRecord* rec = rc.get(r.alloc_base);
         if (!rec || !rec->uffd) { flush_uffd(); continue; }
         const uintptr_t rl = std::max(lo, r.base);
         const uintptr_t rh = std::min(hi, r.base + r.size);
@@ -714,10 +729,24 @@ size_t ww_collect_locked(uintptr_t lo, uintptr_t hi, void** out, size_t cap) {
         if (hi <= rec.base || lo >= rec.base + rec.size) continue;
         const size_t p0 = (std::max(lo, rec.base) - rec.base) / kPageSize;
         const size_t p1 = (std::min(hi, rec.base + rec.size) - rec.base) / kPageSize;
-        for (size_t p = p0; p < p1; ++p) {
-            if (!rec.get(p)) continue;
-            if (out && found < cap) out[found] = reinterpret_cast<void*>(rec.base + p * kPageSize);
-            ++found;
+        if (p0 >= p1) continue;
+        // 64 pages per word: clean words are skipped whole, dirty pages come out in ascending order (as the page loop did)
+        const size_t w0 = p0 >> 6, w1 = (p1 - 1) >> 6;
+        for (size_t w = w0; w <= w1; ++w) {
+            uint64_t bits = rec.dirty[w];
+            if (!bits) continue;
+            if (w == w0) bits &= ~0ull << (p0 & 63);
+            if (w == w1 && ((p1 - 1) & 63) != 63) bits &= (2ull << ((p1 - 1) & 63)) - 1;
+            if (!out || found >= cap) {
+                found += static_cast<size_t>(std::popcount(bits));
+                continue;
+            }
+            while (bits) {
+                const size_t p = (w << 6) + static_cast<size_t>(std::countr_zero(bits));
+                bits &= bits - 1;
+                if (found < cap) out[found] = reinterpret_cast<void*>(rec.base + p * kPageSize);
+                ++found;
+            }
         }
     }
     return found;
@@ -743,12 +772,13 @@ SIZE_T GetWriteWatch(ULONG reset_flag, void* base_addr, SIZE_T region_size, void
         bool all_uffd = true;
         bool any_ww = false;
         std::vector<std::pair<uintptr_t, uintptr_t>> spans;
+        WwRecordCache rc;
         for (; i < t.rows.size(); ++i) {
             Region& r = t.rows[i];
             if (r.base >= hi) break;
             if (r.base + r.size <= lo) continue;
             if (!r.ww || !(r.state & MEM_COMMIT)) continue;
-            WWRecord* rec = ww_record_for(r.alloc_base);
+            WWRecord* rec = rc.get(r.alloc_base);
             if (!rec || !rec->uffd) { all_uffd = false; break; }
             any_ww = true;
             const uintptr_t rl = std::max(lo, r.base);

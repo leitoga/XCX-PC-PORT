@@ -8,6 +8,9 @@
 set -u
 cd "$(dirname "$0")" || exit 1
 
+# MangoHud's Vulkan layer breaks the swapchain and crashes the port: off unless XCX_MANGOHUD=1
+if [ "${XCX_MANGOHUD:-0}" != 1 ]; then export MANGOHUD=0 DISABLE_MANGOHUD=1; fi
+
 export XC2_301_BOOTPARAM=1
 export XC2_301_VAMM=1
 export NXRT_SYSTEM_LANGUAGE=${NXRT_SYSTEM_LANGUAGE:-LatinAmericanSpanish}

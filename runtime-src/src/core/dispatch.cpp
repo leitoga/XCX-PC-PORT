@@ -11,6 +11,9 @@
 
 #include <algorithm>
 #include <bit>
+#include <chrono>
+#include <cstdio>
+#include <x86intrin.h>
 #include <atomic>
 #include <cstring>
 #include <memory>
@@ -23,6 +26,7 @@
 #include "nxrt/config.h"
 #include "nxrt/log.h"
 #include "nxrt/memory.h"
+#include "nxrt/nxmodule.h"
 
 // The flat table of the main module's functions, under C names: one entry per 4-byte guest slot of [kMainBase, kMainBase +
 // kFlatSpan), the function as an offset from nx_fn_flat_host (0: not a registered function). Generated code built with a cxx.h that
@@ -182,7 +186,111 @@ std::atomic<bool> g_hle_trace_on{false};
 
 size_t thunk_index(uint64_t addr) { return static_cast<size_t>((addr - mem::kHleBase) / 16); }
 
+// ---- [diag] hle_profile ---------------------------------------------------------------------------------------------------
+// Per-thread tables written only by their own thread (relaxed atomic_ref stores, no LOCK prefix); the reporter reads them with
+// relaxed loads and keeps its own snapshot, so nothing is ever reset under a running thread.
+constexpr size_t kProfSlots = 4096;                    // thunk indices at or past the last slot share it ("(other)")
+struct ProfThread {
+    uint64_t ticks[kProfSlots] = {};
+    uint64_t calls[kProfSlots] = {};
+    uint64_t seen_ticks[kProfSlots] = {};               // reporter's snapshot at its previous report
+    uint64_t seen_calls[kProfSlots] = {};
+    std::atomic<uint64_t> name_tick{0};
+    char name[40] = {};
+};
+std::atomic<bool> g_prof_on{false};
+std::mutex g_prof_mu;
+std::vector<ProfThread*> g_prof_threads;               // never freed: a thread's last numbers stay reportable after it exits
+thread_local ProfThread* t_prof = nullptr;
+thread_local uint64_t t_prof_child = 0;                // rdtsc ticks of nested HLE calls inside the current one
+uint64_t g_prof_tsc0 = 0;
+std::chrono::steady_clock::time_point g_prof_wall0;
+
+void prof_set_name(ProfThread* p) {
+    const char* n = log_thread_name();
+    std::snprintf(p->name, sizeof p->name, "%s", (n && *n) ? n : "?");
+}
+
+ProfThread* prof_thread() {
+    if (ProfThread* p = t_prof) return p;
+    auto* p = new ProfThread();
+    prof_set_name(p);
+    std::lock_guard<std::mutex> lk(g_prof_mu);
+    g_prof_threads.push_back(p);
+    t_prof = p;
+    return p;
+}
+
+[[gnu::noinline]] void prof_call(HleFn fn, ::Ctx* c, size_t idx) {
+    ProfThread* p = prof_thread();
+    const uint64_t saved_child = t_prof_child;
+    t_prof_child = 0;
+    const uint64_t t0 = __rdtsc();
+    fn(c);
+    const uint64_t dt = __rdtsc() - t0;
+    const uint64_t excl = dt > t_prof_child ? dt - t_prof_child : 0;
+    const size_t s = idx < kProfSlots ? idx : kProfSlots - 1;
+    std::atomic_ref<uint64_t>(p->ticks[s]).store(p->ticks[s] + excl, std::memory_order_relaxed);
+    std::atomic_ref<uint64_t>(p->calls[s]).store(p->calls[s] + 1, std::memory_order_relaxed);
+    t_prof_child = saved_child + dt;
+    // the thread's name may be set after its first HLE call: refresh it now and then
+    if ((p->calls[s] & 0xFFFF) == 1) prof_set_name(p);
+}
+
 }  // namespace
+
+bool hle_profile_on() { return g_prof_on.load(std::memory_order_relaxed); }
+
+void hle_profile_report(double frames) {
+    if (!hle_profile_on() || frames <= 0) return;
+    const double ns = std::chrono::duration<double, std::nano>(std::chrono::steady_clock::now() - g_prof_wall0).count();
+    const double tsc_per_ns = ns > 0 ? static_cast<double>(__rdtsc() - g_prof_tsc0) / ns : 0;
+    if (tsc_per_ns <= 0) return;
+    const double to_ms = 1.0 / (tsc_per_ns * 1e6);
+    struct Row { const char* name; double ms; double calls; };
+    struct ThreadRow { std::string name; double ms; double calls; std::vector<Row> top; };
+    std::vector<ThreadRow> rows;
+    const size_t nthunks = std::min(g_thunk_count.load(std::memory_order_acquire), kProfSlots);
+    {
+        std::lock_guard<std::mutex> lk(g_prof_mu);
+        for (ProfThread* p : g_prof_threads) {
+            ThreadRow tr{p->name, 0, 0, {}};
+            for (size_t s = 0; s < kProfSlots; ++s) {
+                const uint64_t t = std::atomic_ref<uint64_t>(p->ticks[s]).load(std::memory_order_relaxed);
+                const uint64_t n = std::atomic_ref<uint64_t>(p->calls[s]).load(std::memory_order_relaxed);
+                const uint64_t dt = t - p->seen_ticks[s], dn = n - p->seen_calls[s];
+                p->seen_ticks[s] = t;
+                p->seen_calls[s] = n;
+                if (!dn) continue;
+                const double ms = static_cast<double>(dt) * to_ms / frames;
+                tr.ms += ms;
+                tr.calls += static_cast<double>(dn) / frames;
+                const char* nm = s + 1 == kProfSlots ? "(other)" : (s < nthunks && g_hle_fast[s].name ? g_hle_fast[s].name : "?");
+                tr.top.push_back({nm, ms, static_cast<double>(dn) / frames});
+            }
+            if (tr.calls > 0) rows.push_back(std::move(tr));
+        }
+    }
+    std::sort(rows.begin(), rows.end(), [](const ThreadRow& a, const ThreadRow& b) { return a.ms > b.ms; });
+    std::string line;
+    char buf[160];
+    for (size_t i = 0; i < rows.size() && i < 8; ++i) {
+        std::snprintf(buf, sizeof buf, "%s%s %.2f ms (%.0f calls)", i ? ", " : "", rows[i].name.c_str(), rows[i].ms, rows[i].calls);
+        line += buf;
+    }
+    NXLOG_I("hleprof", "hleprof: HLE time per frame by thread (%.0f frames): %s", frames, line.c_str());
+    for (size_t i = 0; i < rows.size() && i < 3; ++i) {
+        auto& top = rows[i].top;
+        std::sort(top.begin(), top.end(), [](const Row& a, const Row& b) { return a.ms > b.ms; });
+        line.clear();
+        for (size_t j = 0; j < top.size() && j < 14; ++j) {
+            const double us = top[j].calls > 0 ? top[j].ms * 1000.0 / top[j].calls : 0;
+            std::snprintf(buf, sizeof buf, "%s%s %.3f ms %.0f/f %.2f us", j ? ", " : "", top[j].name, top[j].ms, top[j].calls, us);
+            line += buf;
+        }
+        NXLOG_I("hleprof", "hleprof: top on %s: %s", rows[i].name.c_str(), line.c_str());
+    }
+}
 
 void hle_mark_needs_name(HleFn fn) { g_named_hle_fn.store(fn, std::memory_order_release); }
 
@@ -197,6 +305,7 @@ void fn_register(uint64_t guest_addr, GuestFn fn) {
             t->slots[h].fn.store(fn, std::memory_order_release);
             flat_put(guest_addr, fn);
             g_fn_epoch.fetch_add(1, std::memory_order_release);      // a replaced function: the per-thread caches may hold the old one
+            import_fns_invalidate();                                  // and so may host_import's per-import fast path
             return;
         }
         if (!a) break;
@@ -363,6 +472,12 @@ void dispatch_call(::Ctx* c, uint64_t addr) {
     if (in_hle_range) {
         if (!g_hle_trace_checked.load(std::memory_order_relaxed)) {
             g_hle_trace_on.store(!hle_trace().prefix.empty(), std::memory_order_relaxed);
+            if (config_get_int("diag", "hle_profile", 0) != 0 && !g_prof_on.load(std::memory_order_relaxed)) {
+                g_prof_tsc0 = __rdtsc();
+                g_prof_wall0 = std::chrono::steady_clock::now();
+                g_prof_on.store(true, std::memory_order_release);
+                NXLOG_I("hleprof", "hleprof: on ([diag] hle_profile): HLE handler time per thread every 10 s");
+            }
             g_hle_trace_checked.store(true, std::memory_order_release);
         }
         const size_t idx = thunk_index(addr);
@@ -370,13 +485,14 @@ void dispatch_call(::Ctx* c, uint64_t addr) {
             !g_hle_trace_on.load(std::memory_order_relaxed) && !ft::on()) {
             const HleFast& hf = g_hle_fast[idx];
             if (HleFn fn = hf.fn.load(std::memory_order_acquire)) {
+                const bool prof = g_prof_on.load(std::memory_order_relaxed);
                 if (fn != g_named_hle_fn.load(std::memory_order_relaxed)) {
-                    fn(c);
+                    if (prof) prof_call(fn, c, idx); else fn(c);
                     return;
                 }
                 const char* saved = t_hle_name;
                 t_hle_name = hf.name;
-                fn(c);
+                if (prof) prof_call(fn, c, idx); else fn(c);
                 t_hle_name = saved;
                 return;
             }

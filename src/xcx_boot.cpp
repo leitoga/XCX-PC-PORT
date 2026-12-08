@@ -97,6 +97,14 @@ struct SkelBoneCache {
     int32_t idx_hip = -1;
     int32_t idx_tw_l = -1;
     int32_t idx_tw_r = -1;
+    int32_t idx_tg_l = -1;
+    int32_t idx_tg_r = -1;
+    int32_t idx_leg_l = -1;
+    int32_t idx_leg_r = -1;
+    int32_t idx_bust_la = -1;
+    int32_t idx_bust_lb = -1;
+    int32_t idx_bust_ra = -1;
+    int32_t idx_bust_rb = -1;
 };
 
 std::mutex g_chr_scale_mu;
@@ -147,7 +155,7 @@ bool lookup_skel_owner(uint64_t skel_holder, bool *out_female, bool *out_avatar)
     return false;
 }
 
-bool resolve_hip_bone_indices(uint64_t skel_holder, int32_t *idx_hip, int32_t *idx_tw_l, int32_t *idx_tw_r) {
+bool resolve_body_bone_indices(uint64_t skel_holder, SkelBoneCache *out) {
     uint64_t skel = 0;
     std::memcpy(&skel, reinterpret_cast<const void *>(skel_holder + 200ULL), sizeof(skel));
     if (!skel) return false;
@@ -159,10 +167,10 @@ bool resolve_hip_bone_indices(uint64_t skel_holder, int32_t *idx_hip, int32_t *i
         std::lock_guard<std::mutex> lk(g_chr_scale_mu);
         for (const auto &c : g_skel_bone_cache) {
             if (c.skel_res == skel_res) {
-                *idx_hip = c.idx_hip;
-                *idx_tw_l = c.idx_tw_l;
-                *idx_tw_r = c.idx_tw_r;
-                return (c.idx_hip >= 0 || c.idx_tw_l >= 0 || c.idx_tw_r >= 0);
+                *out = c;
+                return (c.idx_hip >= 0 || c.idx_tw_l >= 0 || c.idx_tw_r >= 0 ||
+                        c.idx_tg_l >= 0 || c.idx_tg_r >= 0 ||
+                        c.idx_bust_la >= 0 || c.idx_bust_ra >= 0);
             }
         }
     }
@@ -173,15 +181,25 @@ bool resolve_hip_bone_indices(uint64_t skel_holder, int32_t *idx_hip, int32_t *i
     std::memcpy(&names_arr, reinterpret_cast<const void *>(skel_res + 48ULL), sizeof(names_arr));
     if (!names_arr || count == 0 || count > 1024) return false;
 
-    int32_t hip = -1, tw_l = -1, tw_r = -1;
+    SkelBoneCache entry{};
+    entry.skel_res = skel_res;
     for (uint32_t i = 0; i < count; ++i) {
         uint64_t name_ptr = 0;
         std::memcpy(&name_ptr, reinterpret_cast<const void *>(names_arr + static_cast<uint64_t>(i) * 16ULL), sizeof(name_ptr));
         if (!name_ptr) continue;
         const char *nm = reinterpret_cast<const char *>(name_ptr);
-        if (std::strcmp(nm, "JD_hip") == 0) hip = static_cast<int32_t>(i);
-        else if (std::strcmp(nm, "TW_hip_L") == 0) tw_l = static_cast<int32_t>(i);
-        else if (std::strcmp(nm, "TW_hip_R") == 0) tw_r = static_cast<int32_t>(i);
+        const int32_t idx = static_cast<int32_t>(i);
+        if (std::strcmp(nm, "JD_hip") == 0) entry.idx_hip = idx;
+        else if (std::strcmp(nm, "TW_hip_L") == 0) entry.idx_tw_l = idx;
+        else if (std::strcmp(nm, "TW_hip_R") == 0) entry.idx_tw_r = idx;
+        else if (std::strcmp(nm, "JD_tg_L") == 0) entry.idx_tg_l = idx;
+        else if (std::strcmp(nm, "JD_tg_R") == 0) entry.idx_tg_r = idx;
+        else if (std::strcmp(nm, "JD_leg_L") == 0) entry.idx_leg_l = idx;
+        else if (std::strcmp(nm, "JD_leg_R") == 0) entry.idx_leg_r = idx;
+        else if (std::strcmp(nm, "DJ_bustL_A") == 0) entry.idx_bust_la = idx;
+        else if (std::strcmp(nm, "DJ_bustL_B") == 0) entry.idx_bust_lb = idx;
+        else if (std::strcmp(nm, "DJ_bustR_A") == 0) entry.idx_bust_ra = idx;
+        else if (std::strcmp(nm, "DJ_bustR_B") == 0) entry.idx_bust_rb = idx;
     }
 
     {
@@ -189,20 +207,20 @@ bool resolve_hip_bone_indices(uint64_t skel_holder, int32_t *idx_hip, int32_t *i
         bool updated = false;
         for (auto &c : g_skel_bone_cache) {
             if (c.skel_res == skel_res) {
-                c = SkelBoneCache{skel_res, hip, tw_l, tw_r};
+                c = entry;
                 updated = true;
                 break;
             }
         }
         if (!updated) {
-            g_skel_bone_cache[g_skel_bone_next % 64] = SkelBoneCache{skel_res, hip, tw_l, tw_r};
+            g_skel_bone_cache[g_skel_bone_next % 64] = entry;
             ++g_skel_bone_next;
         }
     }
-    *idx_hip = hip;
-    *idx_tw_l = tw_l;
-    *idx_tw_r = tw_r;
-    return (hip >= 0 || tw_l >= 0 || tw_r >= 0);
+    *out = entry;
+    return (entry.idx_hip >= 0 || entry.idx_tw_l >= 0 || entry.idx_tw_r >= 0 ||
+            entry.idx_tg_l >= 0 || entry.idx_tg_r >= 0 ||
+            entry.idx_bust_la >= 0 || entry.idx_bust_ra >= 0);
 }
 
 inline void normalize_vec3(const float v[3], float out[3]) {
@@ -271,41 +289,106 @@ extern "C" void xcx_apply_skin_bone_scale(uint64_t skel_holder, int32_t bone_idx
     bool is_avatar = false;
     if (!lookup_skel_owner(skel_holder, &is_female, &is_avatar) || !is_female) return;
 
-    const int pct = std::clamp(is_avatar ? nxrt::play::avatar_glutes_pct() : nxrt::play::party_glutes_pct(), 85, 135);
-    if (pct == 100) return;
+    const int glutes_pct = std::clamp(is_avatar ? nxrt::play::avatar_glutes_pct() : nxrt::play::party_glutes_pct(), 85, 135);
+    const int bust_pct = std::clamp(is_avatar ? nxrt::play::avatar_bust_pct() : nxrt::play::party_bust_pct(), 70, 140);
+    if (glutes_pct == 100 && bust_pct <= 100) return;
 
-    int32_t idx_hip = -1, idx_tw_l = -1, idx_tw_r = -1;
-    if (!resolve_hip_bone_indices(skel_holder, &idx_hip, &idx_tw_l, &idx_tw_r)) return;
-    if (bone_idx != idx_hip && bone_idx != idx_tw_l && bone_idx != idx_tw_r) return;
+    SkelBoneCache b{};
+    if (!resolve_body_bone_indices(skel_holder, &b)) return;
 
-    static std::atomic<int> logged{0};
-    if (logged.fetch_add(1, std::memory_order_relaxed) < 4) {
-        std::fprintf(stderr, "[xcx_glutes] avatar=%d bone=%d (hip=%d twL=%d twR=%d) pct=%d\n",
-                     is_avatar ? 1 : 0, bone_idx, idx_hip, idx_tw_l, idx_tw_r, pct);
+    // 1. Glutes + hips + proportional thighs/legs sculpt
+    if (glutes_pct != 100) {
+        const float d = static_cast<float>(glutes_pct - 100) * 0.01f;
+        if (bone_idx == b.idx_hip) {
+            // JD_hip: LocalX = UP (0,+0.99,-0.12), LocalY = FWD (0,+0.12,+0.99), LocalZ = WIDTH (+1,0,0)
+            float uX[3], uY[3];
+            normalize_vec3(&mat16[0], uX);
+            normalize_vec3(&mat16[4], uY);
+            for (int i = 0; i < 3; ++i) {
+                mat16[12 + i] += uX[i] * (0.026f * d) - uY[i] * (0.034f * d);
+            }
+            const float sx = 1.0f + d * 0.26f;
+            const float sy = 1.0f + d * 1.12f;
+            const float sz = 1.0f + d * 0.72f;
+            for (int i = 0; i < 3; ++i) mat16[0 + i] *= sx;
+            for (int i = 0; i < 3; ++i) mat16[4 + i] *= sy;
+            for (int i = 0; i < 3; ++i) mat16[8 + i] *= sz;
+            return;
+        }
+        if (bone_idx == b.idx_tw_l || bone_idx == b.idx_tw_r) {
+            // TW_hip_L: LocalX=WIDTH, LocalY=+UP, LocalZ=+FWD; TW_hip_R: LocalY=-UP, LocalZ=-FWD
+            float uY[3], uZ[3];
+            normalize_vec3(&mat16[4], uY);
+            normalize_vec3(&mat16[8], uZ);
+            const float up_dir = (bone_idx == b.idx_tw_l) ? 1.0f : -1.0f;
+            const float back_dir = (bone_idx == b.idx_tw_l) ? -1.0f : 1.0f;
+            for (int i = 0; i < 3; ++i) {
+                mat16[12 + i] += uY[i] * (up_dir * 0.022f * d) + uZ[i] * (back_dir * 0.026f * d);
+            }
+            const float sx = 1.0f + d * 0.80f;
+            const float sy = 1.0f + d * 0.45f;
+            const float sz = 1.0f + d * 1.24f;
+            for (int i = 0; i < 3; ++i) mat16[0 + i] *= sx;
+            for (int i = 0; i < 3; ++i) mat16[4 + i] *= sy;
+            for (int i = 0; i < 3; ++i) mat16[8 + i] *= sz;
+            return;
+        }
+        if (bone_idx == b.idx_tg_l || bone_idx == b.idx_tg_r) {
+            // JD_tg_L/R (thighs): LocalX = length (untouched), LocalY = depth, LocalZ = width
+            const float sy = 1.0f + d * 0.50f;
+            const float sz = 1.0f + d * 0.58f;
+            for (int i = 0; i < 3; ++i) mat16[4 + i] *= sy;
+            for (int i = 0; i < 3; ++i) mat16[8 + i] *= sz;
+            return;
+        }
+        if (bone_idx == b.idx_leg_l || bone_idx == b.idx_leg_r) {
+            // JD_leg_L/R (lower legs): gentle taper so knee blends naturally from fuller thighs
+            const float sy = 1.0f + d * 0.16f;
+            const float sz = 1.0f + d * 0.20f;
+            for (int i = 0; i < 3; ++i) mat16[4 + i] *= sy;
+            for (int i = 0; i < 3; ++i) mat16[8 + i] *= sz;
+            return;
+        }
     }
 
-    const float d = static_cast<float>(pct - 100) * 0.01f;
-    if (bone_idx == idx_hip) {
-        float uY[3];
-        normalize_vec3(&mat16[4], uY);
-        for (int i = 0; i < 3; ++i) mat16[12 + i] -= uY[i] * (0.025f * d);
-        const float sx = 1.0f + d * 0.12f;
-        const float sy = 1.0f + d * 0.85f;
-        const float sz = 1.0f + d * 0.60f;
-        for (int i = 0; i < 3; ++i) mat16[0 + i] *= sx;
-        for (int i = 0; i < 3; ++i) mat16[4 + i] *= sy;
-        for (int i = 0; i < 3; ++i) mat16[8 + i] *= sz;
-    } else {
-        float uZ[3];
-        normalize_vec3(&mat16[8], uZ);
-        const float dir = (bone_idx == idx_tw_l) ? -1.0f : 1.0f;
-        for (int i = 0; i < 3; ++i) mat16[12 + i] += uZ[i] * (dir * 0.015f * d);
-        const float sx = 1.0f + d * 0.65f;
-        const float sy = 1.0f + d * 0.30f;
-        const float sz = 1.0f + d * 1.00f;
-        for (int i = 0; i < 3; ++i) mat16[0 + i] *= sx;
-        for (int i = 0; i < 3; ++i) mat16[4 + i] *= sy;
-        for (int i = 0; i < 3; ++i) mat16[8 + i] *= sz;
+    // 2. Bust shape refinement above 100%: rounder, fuller, natural cleavage & lift (avoid pointy cone at max)
+    if (bust_pct > 100) {
+        const float bd = static_cast<float>(bust_pct - 100) * 0.01f;
+        if (bone_idx == b.idx_bust_la || bone_idx == b.idx_bust_ra) {
+            // DJ_bustL_A / DJ_bustR_A: LocalX=+FWD, LocalY=+UP, LocalZ=-X (toward Right)
+            float uY[3], uZ[3];
+            normalize_vec3(&mat16[4], uY);
+            normalize_vec3(&mat16[8], uZ);
+            const float inward_dir = (bone_idx == b.idx_bust_la) ? 1.0f : -1.0f;
+            for (int i = 0; i < 3; ++i) {
+                mat16[12 + i] += uY[i] * (0.010f * bd) + uZ[i] * (inward_dir * 0.015f * bd);
+            }
+            const float sx = 1.0f - bd * 0.14f;
+            const float sy = 1.0f + bd * 0.18f;
+            const float sz = 1.0f + bd * 0.24f;
+            for (int i = 0; i < 3; ++i) mat16[0 + i] *= sx;
+            for (int i = 0; i < 3; ++i) mat16[4 + i] *= sy;
+            for (int i = 0; i < 3; ++i) mat16[8 + i] *= sz;
+            return;
+        }
+        if (bone_idx == b.idx_bust_lb || bone_idx == b.idx_bust_rb) {
+            // DJ_bustL_B: LocalX=+FWD, LocalY=+UP, LocalZ=-X; DJ_bustR_B: LocalX=-FWD, LocalY=-UP, LocalZ=-X
+            float uY[3], uZ[3];
+            normalize_vec3(&mat16[4], uY);
+            normalize_vec3(&mat16[8], uZ);
+            const float up_dir = (bone_idx == b.idx_bust_lb) ? 1.0f : -1.0f;
+            const float inward_dir = (bone_idx == b.idx_bust_lb) ? 1.0f : -1.0f;
+            for (int i = 0; i < 3; ++i) {
+                mat16[12 + i] += uY[i] * (up_dir * 0.006f * bd) + uZ[i] * (inward_dir * 0.010f * bd);
+            }
+            const float sx = 1.0f - bd * 0.18f;
+            const float sy = 1.0f + bd * 0.12f;
+            const float sz = 1.0f + bd * 0.16f;
+            for (int i = 0; i < 3; ++i) mat16[0 + i] *= sx;
+            for (int i = 0; i < 3; ++i) mat16[4 + i] *= sy;
+            for (int i = 0; i < 3; ++i) mat16[8 + i] *= sz;
+            return;
+        }
     }
 }
 

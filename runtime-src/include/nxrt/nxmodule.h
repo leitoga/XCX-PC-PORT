@@ -60,6 +60,13 @@ const char* import_name(uint32_t import_id);
 // Guest address host_import(c, import_id) dispatches to: a lifted function of another module or an HLE thunk. 0 for an unknown id.
 // The answer is cached per (module, symbol); registering a module or overriding a symbol invalidates the cache.
 uint64_t import_resolve(uint32_t import_id);
+// host_import fast path: the lifted function an import resolved to, with its name (nullptr: not resolved yet, an HLE thunk or a
+// stub; host_import then takes the general path). import_fn_fill records it after a general-path resolve; import_fns_invalidate
+// (dispatch.cpp, when a lifted function is replaced) drops every recorded one.
+GuestFn import_fn(uint32_t import_id, const char** name);
+bool import_fast_call(Ctx* c, uint32_t import_id);
+void import_fn_fill(uint32_t import_id, uint64_t target);
+void import_fns_invalidate();
 // Guest address of a DynSym of a registered module (ABI 3: DynSym.value as is), 0 if it is not defined.
 uint64_t nxmodule_symbol_address(const NxModule* nx, int sym);
 // The typeinfo address behind filter `filter` (> 0) of an FDE of module `nx`: types[fde.type_first + filter - 1], or, when that slot

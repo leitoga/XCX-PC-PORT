@@ -186,17 +186,57 @@ NX_HOT int v_f3s_fast(V128 *d, __m128 a, __m128 b, const V128 *acc, int op, int 
     nx_stps(d, r, n);
     return 1;
 }
+
+NX_HOT __m128d nx_ldpd(const V128 *p, int n) {
+    return n == 2 ? _mm_loadu_pd(p->df) : _mm_load_sd(p->df);
+}
+NX_HOT void nx_stpd(V128 *d, __m128d r, int n) {
+    if (n == 1) r = _mm_move_sd(_mm_setzero_pd(), r);
+    _mm_storeu_pd(d->df, r);
+}
+NX_HOT int nx_nanpd(__m128d r, int n) { return _mm_movemask_pd(_mm_cmpunord_pd(r, r)) & nx_lanes(n); }
+NX_HOT __m128d nx_signpd(void) { return _mm_castsi128_pd(_mm_set1_epi64x((long long)0x8000000000000000ull)); }
+
+NX_HOT int v_f3d_fast(V128 *d, __m128d a, __m128d b, const V128 *acc, int op, int n) {
+    const __m128d sign = nx_signpd();
+    __m128d r;
+    switch (op) {
+    case F_ADD: r = _mm_add_pd(a, b); break;
+    case F_SUB: r = _mm_sub_pd(a, b); break;
+    case F_MUL: r = _mm_mul_pd(a, b); break;
+    case F_DIV: r = _mm_div_pd(a, b); break;
+    case F_ABD:
+        r = _mm_sub_pd(a, b);
+        if (__builtin_expect(nx_nanpd(r, n), 0)) return 0;
+        nx_stpd(d, _mm_andnot_pd(sign, r), n);
+        return 1;
+#ifdef __FMA__
+    case F_MLA: r = _mm_fmadd_pd(a, b, nx_ldpd(acc, n)); break;
+    case F_MLS: r = _mm_fnmadd_pd(a, b, nx_ldpd(acc, n)); break;
+    case F_RECPS: r = _mm_fnmadd_pd(a, b, _mm_set1_pd(2.0)); break;
+#endif
+    case F_CMEQ: nx_stpd(d, _mm_cmpeq_pd(a, b), n); return 1;
+    case F_CMGE: nx_stpd(d, _mm_cmpge_pd(a, b), n); return 1;
+    case F_CMGT: nx_stpd(d, _mm_cmpgt_pd(a, b), n); return 1;
+    default: return 0;
+    }
+    if (__builtin_expect(nx_nanpd(r, n), 0)) return 0;
+    nx_stpd(d, r, n);
+    return 1;
+}
 #endif
 
 NX_HOT void v_f3v(V128 *d, const V128 *pn, const V128 *pm, int op, int dbl, int n) {
 #ifdef NX_X86_SIMD
-    if (!dbl && v_f3s_fast(d, nx_ldps(pn, n), nx_ldps(pm, n), d, op, n)) return;
+    if (!dbl) { if (__builtin_expect(v_f3s_fast(d, nx_ldps(pn, n), nx_ldps(pm, n), d, op, n), 1)) return; }
+    else { if (__builtin_expect(v_f3d_fast(d, nx_ldpd(pn, n), nx_ldpd(pm, n), d, op, n), 1)) return; }
 #endif
     v_f3v_ref(d, pn, pm, op, dbl, n);
 }
 NX_HOT void v_f3e(V128 *d, const V128 *pn, const V128 *pm, int idx, int op, int dbl, int n) {
 #ifdef NX_X86_SIMD
-    if (!dbl && v_f3s_fast(d, nx_ldps(pn, n), _mm_set1_ps(pm->f[idx]), d, op, n)) return;
+    if (!dbl) { if (__builtin_expect(v_f3s_fast(d, nx_ldps(pn, n), _mm_set1_ps(pm->f[idx]), d, op, n), 1)) return; }
+    else { if (__builtin_expect(v_f3d_fast(d, nx_ldpd(pn, n), _mm_set1_pd(pm->df[idx]), d, op, n), 1)) return; }
 #endif
     v_f3e_ref(d, pn, pm, idx, op, dbl, n);
 }
@@ -260,6 +300,15 @@ NX_HOT void v_f1v(V128 *d, const V128 *pn, int op, int dbl, int n) {
         case F1_NEG: r = _mm_xor_ps(a, nx_signps()); break;
         case F1_SQRT: r = _mm_sqrt_ps(a); ok = !nx_nanps(r, n); break;
         case F1_SCVTF: r = _mm_cvtepi32_ps(_mm_castps_si128(a)); break;
+        case F1_CVTZS: {
+            /* All lanes finite and strictly in [-2147483520.0f, 2147483520.0f]: _mm_cvttps_epi32 is bit-exact. */
+            const __m128 lim = _mm_set1_ps(2147483520.0f);
+            const __m128 in_rng = _mm_cmple_ps(_mm_andnot_ps(nx_signps(), a), lim);
+            if ((_mm_movemask_ps(in_rng) & nx_lanes(n)) == nx_lanes(n))
+                r = _mm_castsi128_ps(_mm_cvttps_epi32(a));
+            else ok = 0;
+            break;
+        }
         case F1_CMEQ0: r = _mm_cmpeq_ps(a, zero); break;
         case F1_CMGT0: r = _mm_cmpgt_ps(a, zero); break;
         case F1_CMGE0: r = _mm_cmpge_ps(a, zero); break;
@@ -311,7 +360,7 @@ static inline uint64_t v_sat_u(__int128 v, int sz) {
     return (uint64_t)v;
 }
 
-static inline void v_i3v(V128 *d, const V128 *pn, const V128 *pm, int op, int sz, int n) {
+NX_SLOW void v_i3v_ref(V128 *d, const V128 *pn, const V128 *pm, int op, int sz, int n) {
     V128 a = *pn, b = *pm, acc = *d, r;
     r.d[0] = 0; r.d[1] = 0;
     uint64_t ones = sz == 3 ? ~0ull : ((1ull << (8 << sz)) - 1);
@@ -336,6 +385,111 @@ static inline void v_i3v(V128 *d, const V128 *pn, const V128 *pm, int op, int sz
         vset(&r, sz, i, z);
     }
     *d = r;
+}
+
+NX_HOT void v_i3v(V128 *d, const V128 *pn, const V128 *pm, int op, int sz, int n) {
+#ifdef NX_X86_SIMD
+    const int bytes = n << sz;
+    if (bytes == 16 || bytes == 8) {
+        const __m128i a = _mm_loadu_si128((const __m128i *)pn);
+        const __m128i b = _mm_loadu_si128((const __m128i *)pm);
+        __m128i r;
+        int ok = 1;
+        switch (op) {
+        case I_ADD:
+            r = sz == 0 ? _mm_add_epi8(a, b) : sz == 1 ? _mm_add_epi16(a, b)
+              : sz == 2 ? _mm_add_epi32(a, b) : _mm_add_epi64(a, b);
+            break;
+        case I_SUB:
+            r = sz == 0 ? _mm_sub_epi8(a, b) : sz == 1 ? _mm_sub_epi16(a, b)
+              : sz == 2 ? _mm_sub_epi32(a, b) : _mm_sub_epi64(a, b);
+            break;
+        case I_MUL:
+            if (sz == 1) r = _mm_mullo_epi16(a, b);
+#ifdef __SSE4_1__
+            else if (sz == 2) r = _mm_mullo_epi32(a, b);
+#endif
+            else ok = 0;
+            break;
+        case I_MLA:
+            if (sz == 1) r = _mm_add_epi16(_mm_loadu_si128((const __m128i *)d), _mm_mullo_epi16(a, b));
+#ifdef __SSE4_1__
+            else if (sz == 2) r = _mm_add_epi32(_mm_loadu_si128((const __m128i *)d), _mm_mullo_epi32(a, b));
+#endif
+            else ok = 0;
+            break;
+        case I_CMEQ:
+            if (sz == 0) r = _mm_cmpeq_epi8(a, b);
+            else if (sz == 1) r = _mm_cmpeq_epi16(a, b);
+            else if (sz == 2) r = _mm_cmpeq_epi32(a, b);
+#ifdef __SSE4_1__
+            else r = _mm_cmpeq_epi64(a, b);
+#else
+            else ok = 0;
+#endif
+            break;
+        case I_CMGT:
+            if (sz == 0) r = _mm_cmpgt_epi8(a, b);
+            else if (sz == 1) r = _mm_cmpgt_epi16(a, b);
+            else if (sz == 2) r = _mm_cmpgt_epi32(a, b);
+#ifdef __SSE4_2__
+            else r = _mm_cmpgt_epi64(a, b);
+#else
+            else ok = 0;
+#endif
+            break;
+        case I_CMGE:
+            if (sz == 0) r = _mm_xor_si128(_mm_cmpgt_epi8(b, a), _mm_set1_epi32(-1));
+            else if (sz == 1) r = _mm_xor_si128(_mm_cmpgt_epi16(b, a), _mm_set1_epi32(-1));
+            else if (sz == 2) r = _mm_xor_si128(_mm_cmpgt_epi32(b, a), _mm_set1_epi32(-1));
+#ifdef __SSE4_2__
+            else r = _mm_xor_si128(_mm_cmpgt_epi64(b, a), _mm_set1_epi32(-1));
+#else
+            else ok = 0;
+#endif
+            break;
+        case I_CMTST: {
+            const __m128i z = _mm_setzero_si128(), ab = _mm_and_si128(a, b);
+            if (sz == 0) r = _mm_xor_si128(_mm_cmpeq_epi8(ab, z), _mm_set1_epi32(-1));
+            else if (sz == 1) r = _mm_xor_si128(_mm_cmpeq_epi16(ab, z), _mm_set1_epi32(-1));
+            else if (sz == 2) r = _mm_xor_si128(_mm_cmpeq_epi32(ab, z), _mm_set1_epi32(-1));
+#ifdef __SSE4_1__
+            else r = _mm_xor_si128(_mm_cmpeq_epi64(ab, z), _mm_set1_epi32(-1));
+#else
+            else ok = 0;
+#endif
+            break;
+        }
+        case I_SQADD:
+            if (sz == 0) r = _mm_adds_epi8(a, b);
+            else if (sz == 1) r = _mm_adds_epi16(a, b);
+            else ok = 0;
+            break;
+        case I_UQADD:
+            if (sz == 0) r = _mm_adds_epu8(a, b);
+            else if (sz == 1) r = _mm_adds_epu16(a, b);
+            else ok = 0;
+            break;
+        case I_SQSUB:
+            if (sz == 0) r = _mm_subs_epi8(a, b);
+            else if (sz == 1) r = _mm_subs_epi16(a, b);
+            else ok = 0;
+            break;
+        case I_UQSUB:
+            if (sz == 0) r = _mm_subs_epu8(a, b);
+            else if (sz == 1) r = _mm_subs_epu16(a, b);
+            else ok = 0;
+            break;
+        default: ok = 0; break;
+        }
+        if (ok) {
+            if (bytes == 8) r = _mm_move_epi64(r);
+            _mm_storeu_si128((__m128i *)d, r);
+            return;
+        }
+    }
+#endif
+    v_i3v_ref(d, pn, pm, op, sz, n);
 }
 
 /* ADDV: the sum of the n elements (size sz) of n, modulo the size, alone in d (the rest zeroed). */
@@ -441,7 +595,18 @@ static inline void v_xtn(V128 *d, const V128 *pn, int sz, int upper) {
 }
 
 /* BSL / BIT / BIF */
-static inline void v_bitsel(V128 *d, const V128 *pn, const V128 *pm, int kind, int q) {
+NX_HOT void v_bitsel(V128 *d, const V128 *pn, const V128 *pm, int kind, int q) {
+#ifdef NX_X86_SIMD
+    const __m128i x = _mm_loadu_si128((const __m128i *)d);
+    const __m128i n = _mm_loadu_si128((const __m128i *)pn);
+    const __m128i m = _mm_loadu_si128((const __m128i *)pm);
+    __m128i r = kind == 1 ? _mm_or_si128(_mm_and_si128(x, n), _mm_andnot_si128(x, m))
+              : kind == 2 ? _mm_or_si128(_mm_andnot_si128(m, x), _mm_and_si128(n, m))
+              :             _mm_or_si128(_mm_and_si128(x, m), _mm_andnot_si128(m, n));
+    if (!q) r = _mm_move_epi64(r);
+    _mm_storeu_si128((__m128i *)d, r);
+    return;
+#else
     V128 r;
     for (int i = 0; i < 2; i++) {
         uint64_t x = d->d[i], n = pn->d[i], m = pm->d[i];
@@ -451,6 +616,7 @@ static inline void v_bitsel(V128 *d, const V128 *pn, const V128 *pm, int kind, i
     }
     if (!q) r.d[1] = 0;
     *d = r;
+#endif
 }
 
 static inline void v_dup_ref(V128 *d, uint64_t value, int sz, int n) {
@@ -538,7 +704,7 @@ static inline void v_stn(Ctx *c, uint64_t a, int rt, int n, int sz, int q) {
 }
 
 /* UZP1/TRN1/ZIP1/UZP2/TRN2/ZIP2: opcode is bits 14:12 of the instruction. */
-static inline void v_perm(V128 *d, const V128 *pn, const V128 *pm, int opcode, int sz, int n) {
+NX_SLOW void v_perm_ref(V128 *d, const V128 *pn, const V128 *pm, int opcode, int sz, int n) {
     V128 a = *pn, b = *pm, r;
     int part = (opcode >> 2) & 1, kind = opcode & 3, half = n / 2;
     r.d[0] = 0; r.d[1] = 0;
@@ -558,6 +724,35 @@ static inline void v_perm(V128 *d, const V128 *pn, const V128 *pm, int opcode, i
         }
     }
     *d = r;
+}
+NX_HOT void v_perm(V128 *d, const V128 *pn, const V128 *pm, int opcode, int sz, int n) {
+#ifdef NX_X86_SIMD
+    const int part = (opcode >> 2) & 1, kind = opcode & 3;
+    if (sz == 2 && n == 4) {
+        const __m128 a = _mm_loadu_ps(pn->f), b = _mm_loadu_ps(pm->f);
+        __m128 r;
+        if (kind == 1) r = part ? _mm_shuffle_ps(a, b, _MM_SHUFFLE(3, 1, 3, 1)) : _mm_shuffle_ps(a, b, _MM_SHUFFLE(2, 0, 2, 0));
+        else if (kind == 2) {
+            const __m128 t = part ? _mm_shuffle_ps(a, b, _MM_SHUFFLE(3, 1, 3, 1)) : _mm_shuffle_ps(a, b, _MM_SHUFFLE(2, 0, 2, 0));
+            r = _mm_shuffle_ps(t, t, _MM_SHUFFLE(3, 1, 2, 0));
+        } else {
+            r = part ? _mm_unpackhi_ps(a, b) : _mm_unpacklo_ps(a, b);
+        }
+        _mm_storeu_ps(d->f, r);
+        return;
+    } else if (sz == 2 && n == 2) {
+        /* For n = 2 (half = 1), UZP/TRN/ZIP all select [a[part], b[part], 0, 0]. */
+        const __m128i r = _mm_set_epi32(0, 0, (int)pm->w[part], (int)pn->w[part]);
+        _mm_storeu_si128((__m128i *)d, r);
+        return;
+    } else if (sz == 3 && n == 2) {
+        const __m128d a = _mm_loadu_pd(pn->df), b = _mm_loadu_pd(pm->df);
+        const __m128d r = part ? _mm_unpackhi_pd(a, b) : _mm_unpacklo_pd(a, b);
+        _mm_storeu_pd(d->df, r);
+        return;
+    }
+#endif
+    v_perm_ref(d, pn, pm, opcode, sz, n);
 }
 
 /* SSHLL/USHLL (also SXTL/UXTL): widen the low (or high) half and shift left. */

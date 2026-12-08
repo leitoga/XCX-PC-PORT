@@ -764,8 +764,8 @@ void capture_poll(Region* r, std::vector<uint64_t>& out) {
     r->armed_lo = w_first;
     r->armed_hi = w_last;
 
-    // Coalesce armed words across gaps <= 1 word (256 KiB) so GetWriteWatch skips dead holes between armed slices.
-    constexpr uint64_t kMaxGapWords = 1;
+    // Coalesce armed words across gaps <= 16 words (4 MiB) so PAGEMAP_SCAN/GetWriteWatch avoids dozens of syscalls per pool per frame.
+    constexpr uint64_t kMaxGapWords = 16;
     bool span_ok = true;
     for (uint64_t w0 = w_first; w0 <= w_last && span_ok;) {
         const uint64_t first_bits = r->prot[w0].load(std::memory_order_acquire);

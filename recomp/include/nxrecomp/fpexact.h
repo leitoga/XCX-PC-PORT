@@ -5,6 +5,11 @@
 #ifndef NXRECOMP_FPEXACT_H
 #define NXRECOMP_FPEXACT_H
 
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__F16C__) && !defined(NX_NO_SIMD)
+#include <immintrin.h>
+#define NX_X86_F16C 1
+#endif
+
 /* x86 produces a negative quiet NaN for invalid operations, AArch64 a positive one. */
 static inline float fnan32(float r) {
     uint32_t b;
@@ -150,10 +155,28 @@ static inline uint64_t fp_from_half_bits(uint16_t h, int dbl) {
     } else e = exp - 15;
     return sign | ((uint64_t)(e + bias) << fbits) | (frac << (fbits - 10));
 }
-static inline uint16_t f32_to_half(float x) { uint32_t b; memcpy(&b, &x, 4); return fp_to_half_bits(b, 0); }
+static inline uint16_t f32_to_half(float x) {
+#ifdef NX_X86_F16C
+    if (__builtin_expect(x == x, 1))
+        return (uint16_t)_mm_cvtsi128_si32(_mm_cvtps_ph(_mm_set_ss(x), _MM_FROUND_TO_NEAREST_INT));
+#endif
+    uint32_t b; memcpy(&b, &x, 4); return fp_to_half_bits(b, 0);
+}
 static inline uint16_t f64_to_half(double x) { uint64_t b; memcpy(&b, &x, 8); return fp_to_half_bits(b, 1); }
-static inline float half_to_f32(uint16_t h) { uint32_t b = (uint32_t)fp_from_half_bits(h, 0); float x; memcpy(&x, &b, 4); return x; }
-static inline double half_to_f64(uint16_t h) { uint64_t b = fp_from_half_bits(h, 1); double x; memcpy(&x, &b, 8); return x; }
+static inline float half_to_f32(uint16_t h) {
+#ifdef NX_X86_F16C
+    if (__builtin_expect((h & 0x7fffu) <= 0x7c00u, 1))
+        return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int)h)));
+#endif
+    uint32_t b = (uint32_t)fp_from_half_bits(h, 0); float x; memcpy(&x, &b, 4); return x;
+}
+static inline double half_to_f64(uint16_t h) {
+#ifdef NX_X86_F16C
+    if (__builtin_expect((h & 0x7fffu) <= 0x7c00u, 1))
+        return (double)_mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int)h)));
+#endif
+    uint64_t b = fp_from_half_bits(h, 1); double x; memcpy(&x, &b, 8); return x;
+}
 
 /* FMAX / FMIN / FMAXNM / FMINNM (FPMax, FPMin, FPMaxNum, FPMinNum of the Arm manual, FPCR.DN = 0), on bit patterns.
  * A signalling NaN operand wins (first operand first) and is returned quiet; then a quiet NaN (first operand first),

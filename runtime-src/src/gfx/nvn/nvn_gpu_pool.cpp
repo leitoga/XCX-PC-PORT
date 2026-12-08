@@ -1253,7 +1253,7 @@ std::shared_ptr<void> mirror_capture_take() {
     int64_t poll_ns = 0, copy_ns = 0;
     for (Mirror* mp : g_mirrors) {
         Mirror& m = *mp;
-        if (!m.ww || !mem::ww::region_is_vamm(m.ww)) continue;   // heap pools: the replay (their pages must be armed again)
+        if (!m.ww || !mem::ww::region_is_vamm(m.ww) || !mirror_has_any_chunk(m)) continue;   // heap pools & empty mirrors skipped
         pages.clear();
         const auto tp0 = std::chrono::steady_clock::now();
         mem::ww::capture_poll(m.ww, pages);
@@ -1717,15 +1717,28 @@ bool note_gpu_write(uint64_t gpu_address, uint64_t size, int use) {
             p += block;
         }
     }
-    mem::ww::invalidate(m.ww, first, last - first + 1);
-    {
+    if (stale) mem::ww::invalidate(m.ww, first, last - first + 1);
+    if (cpu_snapshot_on()) {
+        // Deduplicate repeated multi-MiB storage buffer notes within the same submission serial
+        // (XC3 logs 22M+ calls / 565B pages; gpu_wr is only ever consulted when cpu_snapshot_on() is active).
+        struct WrSeen { const Mirror* m; uint64_t first, last, ser; };
+        static WrSeen seen[16] = {};
+        static uint32_t seen_next = 0;
         const uint64_t ser = current_serial();
-        for (uint64_t p = first; p <= last; ++p) m.gpu_wr[static_cast<size_t>(p)] = ser;
+        bool covered = false;
+        for (const WrSeen& s : seen) {
+            if (s.m == &m && s.ser == ser && s.first <= first && s.last >= last) { covered = true; break; }
+        }
+        if (!covered) {
+            for (uint64_t p = first; p <= last; ++p) m.gpu_wr[static_cast<size_t>(p)] = ser;
+            seen[seen_next++ & 15] = {&m, first, last, ser};
+        }
     }
     for (uint64_t p = first; p <= last;) {
         const uint64_t lo = p & 63, hi = std::min<uint64_t>(64, lo + (last + 1 - p));
         const uint64_t mask = (hi - lo == 64) ? ~uint64_t{0} : (((uint64_t{1} << (hi - lo)) - 1) << lo);
-        m.want[static_cast<size_t>(p >> 6)] &= ~mask;
+        uint64_t& w = m.want[static_cast<size_t>(p >> 6)];
+        if (w & mask) w &= ~mask;
         p += hi - lo;
     }
     return stale;
@@ -2479,21 +2492,40 @@ void vram_log_periodic() {
                                .count();
     int64_t due = next_log_ns.load(std::memory_order_relaxed);
     if (due == 0) {
-        // First report 30 s after first present (after startup allocations settle), then every 60 s.
+        // First report 30 s after first present (after startup allocations settle), then every 15 s (was 60 s: too coarse to see
+        // video memory fill up before a freeze).
         int64_t expected = 0;
         next_log_ns.compare_exchange_strong(expected, now_ns + 30'000'000'000LL, std::memory_order_relaxed);
         return;
     }
     if (now_ns < due) return;
-    if (!next_log_ns.compare_exchange_strong(due, now_ns + 60'000'000'000LL, std::memory_order_relaxed)) return;
+    if (!next_log_ns.compare_exchange_strong(due, now_ns + 15'000'000'000LL, std::memory_order_relaxed)) return;
     const VramLiveInfo vi = vram_live_info_impl();
-    NXLOG_I(kTag, "vram: %s%llu / %llu MiB (pool copies %llu / %llu MiB, capture %s)",
-            vi.budget_live ? "" : "heap ",
-            static_cast<unsigned long long>(vi.vram_used_mb),
-            static_cast<unsigned long long>(vi.vram_total_mb),
-            static_cast<unsigned long long>(vi.pool_copy_mb),
-            static_cast<unsigned long long>(vi.pool_cap_mb),
-            vi.capture_on ? "on" : "off");
+    // The budget (VK_EXT_memory_budget) is what this process may use with the rest of the desktop's video memory taken out: when the
+    // usage passes it the driver starts moving allocations to system memory, which reads as a crawl or a freeze in game.
+    uint64_t budget_mb = 0;
+    const gfx::Device& dev = device();
+    if (VkPhysicalDevice pd = dev.physical(); pd && dev.features().memory_budget) {
+        VkPhysicalDeviceMemoryBudgetPropertiesEXT budget{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+        VkPhysicalDeviceMemoryProperties2 props{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
+        props.pNext = &budget;
+        vkGetPhysicalDeviceMemoryProperties2(pd, &props);
+        uint64_t b = 0;
+        for (uint32_t i = 0; i < props.memoryProperties.memoryHeapCount; ++i)
+            if (props.memoryProperties.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) b += budget.heapBudget[i];
+        budget_mb = b >> 20;
+    }
+    const bool tight = budget_mb > 0 && vi.vram_used_mb + 256 >= budget_mb;
+    const char* fmt = "vram: %s%llu / %llu MiB, budget %llu MiB%s (pool copies %llu / %llu MiB, capture %s)";
+    const char* note = tight ? ": nearly used up, the driver may move memory to system RAM (stutter or freeze); close other GPU apps" : "";
+    if (tight)
+        NXLOG_W(kTag, fmt, vi.budget_live ? "" : "heap ", static_cast<unsigned long long>(vi.vram_used_mb), static_cast<unsigned long long>(vi.vram_total_mb),
+                static_cast<unsigned long long>(budget_mb), note, static_cast<unsigned long long>(vi.pool_copy_mb),
+                static_cast<unsigned long long>(vi.pool_cap_mb), vi.capture_on ? "on" : "off");
+    else
+        NXLOG_I(kTag, fmt, vi.budget_live ? "" : "heap ", static_cast<unsigned long long>(vi.vram_used_mb), static_cast<unsigned long long>(vi.vram_total_mb),
+                static_cast<unsigned long long>(budget_mb), note, static_cast<unsigned long long>(vi.pool_copy_mb),
+                static_cast<unsigned long long>(vi.pool_cap_mb), vi.capture_on ? "on" : "off");
 }
 
 }  // namespace gpu
