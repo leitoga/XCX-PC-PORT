@@ -55,12 +55,36 @@ def _libzstd():
     return None
 
 
+def _ensure_zstandard():
+    try:
+        import zstandard
+        return zstandard
+    except ImportError:
+        pass
+    # Check port .venv site-packages on Windows/Linux if running from system Python
+    for anc in (HERE, *HERE.parents):
+        for sp in (anc / ".venv" / "Lib" / "site-packages", *anc.glob(".venv/lib/python*/site-packages")):
+            if sp.is_dir():
+                s = str(sp)
+                if s not in sys.path:
+                    sys.path.insert(0, s)
+                try:
+                    import zstandard
+                    return zstandard
+                except ImportError:
+                    pass
+    return None
+
+
 def zstd_compress(data: bytes) -> bytes:
     try:
         from compression import zstd  # Python 3.14+
         return zstd.compress(data, level=ZSTD_LEVEL)
     except ImportError:
         pass
+    zstd_mod = _ensure_zstandard()
+    if zstd_mod is not None:
+        return zstd_mod.ZstdCompressor(level=ZSTD_LEVEL).compress(data)
     try:
         import pyzstd
         return pyzstd.compress(data, {pyzstd.CParameter.compressionLevel: ZSTD_LEVEL})
@@ -77,7 +101,7 @@ def zstd_compress(data: bytes) -> bytes:
     if shutil.which("zstd"):
         import subprocess
         return subprocess.run(["zstd", "-q", "-c", "--ultra", f"-{ZSTD_LEVEL}"], input=data, capture_output=True, check=True).stdout
-    raise ModError("zstd not found: install the zstd library (libzstd1 / zstd package).")
+    raise ModError("zstd not found: install Python 'zstandard' (pip install zstandard) or the zstd package.")
 
 
 def zstd_decompress(data: bytes, size: int) -> bytes:
@@ -86,6 +110,9 @@ def zstd_decompress(data: bytes, size: int) -> bytes:
         return zstd.decompress(data)
     except ImportError:
         pass
+    zstd_mod = _ensure_zstandard()
+    if zstd_mod is not None:
+        return zstd_mod.ZstdDecompressor().decompress(data, max_output_size=size)
     try:
         import pyzstd
         return pyzstd.decompress(data)
@@ -101,7 +128,7 @@ def zstd_decompress(data: bytes, size: int) -> bytes:
     if shutil.which("zstd"):
         import subprocess
         return subprocess.run(["zstd", "-q", "-d", "-c"], input=data, capture_output=True, check=True).stdout
-    raise ModError("zstd not found: install the zstd library (libzstd1 / zstd package).")
+    raise ModError("zstd not found: install Python 'zstandard' (pip install zstandard) or the zstd package.")
 
 
 # ---- the game data -----------------------------------------------------------------------------------------------

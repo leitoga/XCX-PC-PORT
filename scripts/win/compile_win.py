@@ -73,7 +73,7 @@ def main():
             h.update(hp.read_bytes())
     sig = f"O2 {' '.join(simd)} {h.hexdigest()[:12]}"
     sig_file = ROOT / "build" / "obj-win" / ".flags"
-    if sig_file.is_file() and sig_file.read_text(encoding="utf-8").strip() != sig:
+    if not sig_file.is_file() or sig_file.read_text(encoding="utf-8").strip() != sig:
         for old_obj in (ROOT / "build" / "obj-win").glob("*/*.obj"):
             try:
                 old_obj.unlink()

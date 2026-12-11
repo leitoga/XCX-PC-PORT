@@ -685,34 +685,52 @@ public:
         }
         if (!same_out || !in_range(range_, f.render)) {
             preset_epoch_ = epoch;
+            if (f.out.width != cached_out_.width || f.out.height != cached_out_.height) {
+                cached_out_ = f.out;
+                for (int i = 0; i < 4; ++i) cached_valid_[i] = false;
+                static constexpr sl::DLSSMode kProbe[4] = {
+                    sl::DLSSMode::eMaxQuality, sl::DLSSMode::eBalanced,
+                    sl::DLSSMode::eMaxPerformance, sl::DLSSMode::eUltraPerformance};
+                for (int i = 0; i < 4; ++i) cached_valid_[i] = range_for(s, kProbe[i], f.out, &cached_ranges_[i]);
+            }
             sl::DLSSMode m = sl::DLSSMode::eDLAA;
             Range rg{f.out.width, f.out.height, f.out.width, f.out.height};
             const double r = static_cast<double>(f.out.width) / static_cast<double>(f.render.width);
             if (!dlaa_ && r >= 1.01) {
-                static constexpr struct { sl::DLSSMode m; double scale; } kModes[] = {
-                    {sl::DLSSMode::eUltraQuality, 1.3}, {sl::DLSSMode::eMaxQuality, 1.5}, {sl::DLSSMode::eBalanced, 1.0 / 0.58},
+                static constexpr struct { sl::DLSSMode m; double scale; } kModes[4] = {
+                    {sl::DLSSMode::eMaxQuality, 1.5}, {sl::DLSSMode::eBalanced, 1.0 / 0.58},
                     {sl::DLSSMode::eMaxPerformance, 2.0}, {sl::DLSSMode::eUltraPerformance, 3.0}};
                 double best = 1e9;
                 bool best_holds = false;
-                for (const auto& k : kModes) {
-                    Range kr;
-                    if (!range_for(s, k.m, f.out, &kr)) continue;
+                for (int i = 0; i < 4; ++i) {
+                    if (!cached_valid_[i]) continue;
+                    const Range& kr = cached_ranges_[i];
                     const bool holds = in_range(kr, f.render);
-                    const double d = std::fabs(std::log(r / k.scale));
+                    const double d = std::fabs(std::log(r / kModes[i].scale));
                     if ((holds && !best_holds) || (holds == best_holds && d < best)) {
                         best = d;
                         best_holds = holds;
-                        m = k.m;
+                        m = kModes[i].m;
                         rg = kr;
                     }
                 }
+            }
+            // If dynamic resolution momentarily dipped outside every DLSS mode's supported min/max bounds
+            // (e.g. 1460x820 for 4K output falls between Ultra Performance 720p and Performance 1080p),
+            // fall back cleanly to the game's upscaler for this frame without calling slEvaluateFeature
+            // with an invalid input size (which spams NGX 0xbad00005 every frame).
+            if (!in_range(rg, f.render)) {
+                if (!warned_oob_) {
+                    warned_oob_ = true;
+                    NXLOG_W(kTag, "%s: input %ux%u is outside every mode's range for %ux%u; falling back for out-of-range frames",
+                            name(), f.render.width, f.render.height, f.out.width, f.out.height);
+                }
+                return false;
             }
             if ((m != last_mode_ || !same_out) && s.set_options(vp, options(m, f.out)) != sl::Result::eOk) return fail("slDLSSSetOptions");
             if (m != last_mode_ || !same_out)
                 NXLOG_I(kTag, "%s: mode %s, %ux%u -> %ux%u (input range %ux%u .. %ux%u), model preset %s", name(), mode_name(m), f.render.width,
                         f.render.height, f.out.width, f.out.height, rg.min_w, rg.min_h, rg.max_w, rg.max_h, dlss_preset_in_mode(m).c_str());
-            if (!in_range(rg, f.render) && !same_out)
-                NXLOG_W(kTag, "%s: input %ux%u is outside every mode's range for %ux%u", name(), f.render.width, f.render.height, f.out.width, f.out.height);
             last_mode_ = m;
             last_out_ = f.out;
             range_ = rg;
@@ -802,10 +820,13 @@ private:
         return false;
     }
     gfx::Device* dev_;
-    bool dlaa_ = false, failed_ = false;
+    bool dlaa_ = false, failed_ = false, warned_oob_ = false;
     sl::DLSSMode last_mode_ = sl::DLSSMode::eCount;
     uint32_t preset_epoch_ = 0;
     VkExtent2D last_out_ = {};
+    VkExtent2D cached_out_ = {};
+    Range cached_ranges_[4] = {};
+    bool cached_valid_[4] = {};
     Range range_;
 };
 
