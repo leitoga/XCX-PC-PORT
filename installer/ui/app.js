@@ -312,10 +312,7 @@ document.getElementById("mode-dir").addEventListener("click", () => {
 document.getElementById("btn-browse").addEventListener("click", async () => {
   try {
     document.getElementById("ftr-tip").textContent = (lang === "es") ? "Abriendo selector de archivos..." : "Opening file picker...";
-    const res = await api("/api/pick", "POST", {
-      mode: sourceMode,
-      initial: document.getElementById("input-source").value.trim()
-    });
+    const res = await pickPath(sourceMode, document.getElementById("input-source").value.trim());
     if (res.ok && res.path) {
       document.getElementById("input-source").value = res.path;
       document.getElementById("ftr-tip").textContent = res.path;
@@ -331,10 +328,7 @@ document.getElementById("btn-browse").addEventListener("click", async () => {
 document.getElementById("btn-browse-dest").addEventListener("click", async () => {
   try {
     document.getElementById("ftr-tip").textContent = (lang === "es") ? "Abriendo selector de carpeta..." : "Opening folder picker...";
-    const res = await api("/api/pick", "POST", {
-      mode: "install_dir",
-      initial: document.getElementById("input-dest").value.trim()
-    });
+    const res = await pickPath("install_dir", document.getElementById("input-dest").value.trim());
     if (res.ok && res.path) {
       document.getElementById("input-dest").value = res.path;
       document.getElementById("ftr-tip").textContent = res.path;
@@ -813,7 +807,7 @@ async function loadSaves() {
 }
 
 document.getElementById("btn-mod-zip")?.addEventListener("click", async () => {
-  const pick = await api("/api/pick", "POST", { mode: "mod_zip" });
+  const pick = await pickPath("mod_zip");
   if (pick.ok && pick.path) {
     const r = await api("/api/mods/import", "POST", { path: pick.path });
     document.getElementById("ftr-tip").textContent = r.ok ? `Mod importado: ${r.imported}` : (r.error || "Error");
@@ -821,7 +815,7 @@ document.getElementById("btn-mod-zip")?.addEventListener("click", async () => {
   }
 });
 document.getElementById("btn-mod-dir")?.addEventListener("click", async () => {
-  const pick = await api("/api/pick", "POST", { mode: "install_dir" });
+  const pick = await pickPath("install_dir");
   if (pick.ok && pick.path) {
     const r = await api("/api/mods/import", "POST", { path: pick.path });
     document.getElementById("ftr-tip").textContent = r.ok ? `Mod importado: ${r.imported}` : (r.error || "Error");
@@ -844,7 +838,7 @@ document.getElementById("btn-save-backup")?.addEventListener("click", async () =
   loadSaves();
 });
 document.getElementById("btn-save-import")?.addEventListener("click", async () => {
-  const pick = await api("/api/pick", "POST", { mode: "save_file" });
+  const pick = await pickPath("save_file");
   if (pick.ok && pick.path) {
     const r = await api("/api/saves/import", "POST", { path: pick.path });
     document.getElementById("ftr-tip").textContent = r.ok ? `Save importado: ${r.imported}` : (r.error || "Error");
@@ -873,3 +867,185 @@ document.getElementById("btn-xc2-save-write")?.addEventListener("click", async (
     : (r.error || "Error");
   loadSaves();
 });
+
+// ---- Built-in Web File/Folder Picker Fallback (for Linux systems without zenity/kdialog) ----
+function _fpFmtSize(bytes) {
+  if (!bytes || bytes <= 0) return "";
+  const units = ["B", "KB", "MB", "GB", "TB"];
+  let v = bytes, i = 0;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i++; }
+  return `${v.toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+}
+
+function openWebFilePicker(mode, initial) {
+  return new Promise(resolve => {
+    const modal = document.getElementById("fp-modal");
+    if (!modal) return resolve({ ok: false, cancelled: true });
+    const isEs = (typeof lang !== "undefined" && lang === "es");
+    const isDirMode = !["nup", "mod_zip", "image", "save_file"].includes(mode);
+    const titles = isEs ? {
+      nup: "Seleccionar dump (.nup)",
+      mod_zip: "Seleccionar archivo de mod (.zip)",
+      image: "Seleccionar imagen",
+      save_file: "Seleccionar partida o respaldo (.zip / .sav)",
+      dump_dir: "Seleccionar carpeta del dump extraído (exefs/ y romfs/)",
+      install_dir: "Seleccionar carpeta",
+    } : {
+      nup: "Select Dump (.nup)",
+      mod_zip: "Select Mod Archive (.zip)",
+      image: "Select Image",
+      save_file: "Select Save File or Backup (.zip / .sav)",
+      dump_dir: "Select Extracted Dump Folder (exefs/ & romfs/)",
+      install_dir: "Select Folder",
+    };
+
+    const elTitle = document.getElementById("fp-title");
+    const elPath = document.getElementById("fp-path");
+    const elUp = document.getElementById("fp-up");
+    const elGo = document.getElementById("fp-go");
+    const elHidden = document.getElementById("fp-hidden");
+    const elHiddenTxt = document.getElementById("fp-hidden-txt");
+    const elPlaces = document.getElementById("fp-places");
+    const elList = document.getElementById("fp-list");
+    const elStatus = document.getElementById("fp-status");
+    const elSelect = document.getElementById("fp-select");
+    const elCancel = document.getElementById("fp-cancel");
+    const elClose = document.getElementById("fp-close");
+
+    elTitle.textContent = titles[mode] || (isEs ? "Seleccionar ruta" : "Select Path");
+    elGo.textContent = isEs ? "Ir" : "Go";
+    elHiddenTxt.textContent = isEs ? "Ocultos" : "Hidden";
+    elCancel.textContent = isEs ? "Cancelar" : "Cancel";
+    elSelect.textContent = isDirMode ? (isEs ? "Usar esta carpeta" : "Select Folder") : (isEs ? "Seleccionar" : "Select");
+
+    let curPath = initial || "";
+    let parentPath = "";
+    let selectedPath = "";
+    let selectedIsDir = false;
+
+    const cleanup = (result) => {
+      modal.classList.add("hidden");
+      document.removeEventListener("keydown", onKey);
+      elUp.onclick = null;
+      elGo.onclick = null;
+      elHidden.onchange = null;
+      elSelect.onclick = null;
+      elCancel.onclick = null;
+      elClose.onclick = null;
+      modal.onclick = null;
+      elPath.onkeydown = null;
+      resolve(result);
+    };
+
+    const onKey = (ev) => {
+      if (ev.key === "Escape") cleanup({ ok: false, cancelled: true });
+    };
+
+    const updateSelectBtn = () => {
+      if (isDirMode) {
+        const chosen = (selectedPath && selectedIsDir) ? selectedPath : curPath;
+        elSelect.disabled = !chosen;
+        elStatus.textContent = chosen || "";
+      } else {
+        const valid = Boolean(selectedPath && !selectedIsDir);
+        elSelect.disabled = !valid;
+        elStatus.textContent = valid ? selectedPath : (isEs ? "Elegí un archivo de la lista" : "Choose a file from the list");
+      }
+    };
+
+    const loadDir = async (targetPath) => {
+      elList.innerHTML = `<div class="fp-empty">${isEs ? "Cargando..." : "Loading..."}</div>`;
+      const res = await api("/api/fs/list", "POST", {
+        path: targetPath || "",
+        mode,
+        show_hidden: elHidden.checked,
+      });
+      if (!res || !res.ok) {
+        elList.innerHTML = `<div class="fp-empty">${(res && res.error) || "Error"}</div>`;
+        return;
+      }
+      curPath = res.path || "";
+      parentPath = res.parent || "";
+      selectedPath = "";
+      selectedIsDir = false;
+      elPath.value = curPath;
+      elUp.disabled = !parentPath;
+
+      elPlaces.innerHTML = "";
+      (res.places || []).forEach(pl => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = "fp-place" + (pl.path === curPath ? " active" : "");
+        b.textContent = pl.label;
+        b.title = pl.path;
+        b.onclick = () => loadDir(pl.path);
+        elPlaces.appendChild(b);
+      });
+
+      elList.innerHTML = "";
+      const entries = res.entries || [];
+      if (!entries.length) {
+        elList.innerHTML = `<div class="fp-empty">${isEs ? "Carpeta vacía o sin archivos compatibles" : "Empty folder or no matching files"}</div>`;
+      } else {
+        entries.forEach(item => {
+          const row = document.createElement("div");
+          row.className = "fp-row";
+          const nameWrap = document.createElement("div");
+          nameWrap.className = "fp-row-name";
+          nameWrap.textContent = (item.is_dir ? "📁 " : "📄 ") + item.name;
+          row.appendChild(nameWrap);
+          if (!item.is_dir && item.size) {
+            const sz = document.createElement("span");
+            sz.className = "fp-row-size";
+            sz.textContent = _fpFmtSize(item.size);
+            row.appendChild(sz);
+          }
+          row.onclick = () => {
+            elList.querySelectorAll(".fp-row.selected").forEach(x => x.classList.remove("selected"));
+            row.classList.add("selected");
+            selectedPath = item.path;
+            selectedIsDir = item.is_dir;
+            updateSelectBtn();
+          };
+          row.ondblclick = () => {
+            if (item.is_dir) {
+              loadDir(item.path);
+            } else if (!isDirMode) {
+              cleanup({ ok: true, path: item.path });
+            }
+          };
+          elList.appendChild(row);
+        });
+      }
+      updateSelectBtn();
+    };
+
+    elUp.onclick = () => { if (parentPath) loadDir(parentPath); };
+    elGo.onclick = () => loadDir(elPath.value.trim());
+    elPath.onkeydown = (ev) => { if (ev.key === "Enter") loadDir(elPath.value.trim()); };
+    elHidden.onchange = () => loadDir(curPath);
+    elCancel.onclick = () => cleanup({ ok: false, cancelled: true });
+    elClose.onclick = () => cleanup({ ok: false, cancelled: true });
+    modal.onclick = (ev) => { if (ev.target === modal) cleanup({ ok: false, cancelled: true }); };
+    elSelect.onclick = () => {
+      if (isDirMode) {
+        const chosen = (selectedPath && selectedIsDir) ? selectedPath : curPath;
+        if (chosen) cleanup({ ok: true, path: chosen });
+      } else if (selectedPath && !selectedIsDir) {
+        cleanup({ ok: true, path: selectedPath });
+      }
+    };
+
+    document.addEventListener("keydown", onKey);
+    modal.classList.remove("hidden");
+    loadDir(curPath);
+  });
+}
+
+async function pickPath(mode, initial = "") {
+  const res = await api("/api/pick", "POST", { mode, initial });
+  if (res && (res.fallback || (!res.ok && !res.cancelled && /zenity|kdialog|native file picker/i.test(res.error || "")))) {
+    return await openWebFilePicker(mode, res.start || initial || "");
+  }
+  return res || { ok: false, cancelled: true };
+}

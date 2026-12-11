@@ -490,6 +490,33 @@
     </footer>
   </div>
 
+    <!-- Built-in Web File/Folder Picker Modal (fallback when zenity/kdialog is unavailable) -->
+  <div class="fp-backdrop hidden" id="fp-modal" role="dialog" aria-modal="true" aria-labelledby="fp-title">
+    <div class="fp-dialog">
+      <div class="fp-head">
+        <div class="fp-title" id="fp-title">Select File</div>
+        <button class="fp-close" id="fp-close" type="button" aria-label="Close">×</button>
+      </div>
+      <div class="fp-toolbar">
+        <button class="fp-btn" id="fp-up" type="button">↑</button>
+        <input class="fp-path" id="fp-path" type="text" spellcheck="false" />
+        <button class="fp-btn" id="fp-go" type="button">Go</button>
+        <label class="fp-hidden-lbl"><input type="checkbox" id="fp-hidden" /> <span id="fp-hidden-txt">Hidden</span></label>
+      </div>
+      <div class="fp-body">
+        <div class="fp-places" id="fp-places"></div>
+        <div class="fp-list" id="fp-list"></div>
+      </div>
+      <div class="fp-foot">
+        <div class="fp-status" id="fp-status"></div>
+        <div class="fp-actions">
+          <button class="fp-btn" id="fp-cancel" type="button">Cancel</button>
+          <button class="fp-btn fp-primary" id="fp-select" type="button">Select</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <script src="app.js"></script>
 </body>
 </html>

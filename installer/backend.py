@@ -24,7 +24,7 @@ import managers as MGR
 
 IS_XC2 = False
 
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.0.6"
 GITHUB_REPO = "leitoga/XCX-PC-PORT"
 GITHUB_LATEST_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
@@ -314,7 +314,7 @@ def detect_system():
             "clang": bool(shutil.which("clang++")),
             "zstd": bool(shutil.which("zstd")),
             "ar": bool(shutil.which("ar")),
-            "picker": bool(shutil.which("zenity") or shutil.which("kdialog")),
+            "picker": True,
         }
     return {
         "cpu_threads": hw["cpu_threads"],
@@ -537,33 +537,187 @@ def pick_path(mode, initial=""):
             return {"ok": True, "path": p} if p else {"ok": False, "cancelled": True}
         except Exception as e:
             return {"ok": False, "error": str(e)}
-    if shutil.which("zenity"):
-        cmd = ["zenity", "--file-selection", f"--filename={start}/"]
-        if mode == "nup":
-            cmd += ["--title=Select Xenoblade X Switch 2 Dump (.nup)", "--file-filter=Switch 2 NUP (*.nup)|*.nup", "--file-filter=All files|*"]
-        elif mode == "mod_zip":
-            cmd += ["--title=Select Mod Archive (.zip)", "--file-filter=ZIP (*.zip)|*.zip", "--file-filter=All files|*"]
-        elif mode == "save_file":
-            cmd += ["--title=Select Save File or Backup (.zip / .sav)", "--file-filter=Save / Backup (*.zip *.sav)|*.zip *.sav", "--file-filter=All files|*"]
-        elif mode == "dump_dir":
-            cmd += ["--directory", "--title=Select Extracted Dump Folder (contains exefs/ and romfs/)"]
-        else:
-            cmd += ["--directory", "--title=Select Installation Folder"]
-    elif shutil.which("kdialog"):
-        if mode == "nup":
-            cmd = ["kdialog", "--getopenfilename", start, "*.nup|Switch 2 NUP (*.nup)"]
-        else:
-            cmd = ["kdialog", "--getexistingdirectory", start]
-    else:
-        return {"ok": False, "error": "No native file picker (zenity/kdialog) installed."}
+    def _clean_host_env():
+        env = os.environ.copy()
+        for k in (
+            "LD_LIBRARY_PATH", "LD_PRELOAD", "APPDIR", "APPIMAGE", "ARGV0", "OWD",
+            "GTK_PATH", "GTK_EXE_PREFIX", "GTK_DATA_PREFIX", "GDK_PIXBUF_MODULE_FILE",
+            "QT_PLUGIN_PATH", "QML2_IMPORT_PATH", "XDG_DATA_DIRS_ORIG",
+        ):
+            env.pop(k, None)
+        return env
+
+    title_map = {
+        "nup": "Select Xenoblade X Switch 2 Dump (.nup)",
+        "mod_zip": "Select Mod Archive (.zip)",
+        "image": "Select Image",
+        "save_file": "Select Save File or Backup (.zip / .sav)",
+        "dump_dir": "Select Extracted Dump Folder (contains exefs/ and romfs/)",
+        "install_dir": "Select Installation Folder",
+    }
+    title = title_map.get(mode, "Select Installation Folder")
+    is_dir = mode not in ("nup", "mod_zip", "image", "save_file")
+
+    candidates = []
+    for tool in ("zenity", "kdialog", "yad", "qarma", "matedialog"):
+        exe = shutil.which(tool)
+        if not exe:
+            continue
+        if tool in ("zenity", "qarma", "matedialog"):
+            cmd = [exe, "--file-selection", f"--filename={start}/", f"--title={title}"]
+            if mode == "nup":
+                cmd += ["--file-filter=Switch 2 NUP (*.nup)|*.nup", "--file-filter=All files|*"]
+            elif mode == "mod_zip":
+                cmd += ["--file-filter=ZIP (*.zip)|*.zip", "--file-filter=All files|*"]
+            elif mode == "image":
+                cmd += ["--file-filter=Images|*.png *.jpg *.jpeg *.webp *.PNG *.JPG *.JPEG *.WEBP", "--file-filter=All files|*"]
+            elif mode == "save_file":
+                cmd += ["--file-filter=Save / Backup (*.zip *.sav)|*.zip *.sav", "--file-filter=All files|*"]
+            elif is_dir:
+                cmd += ["--directory"]
+            candidates.append((tool, cmd))
+        elif tool == "yad":
+            cmd = [exe, "--file", f"--filename={start}/", f"--title={title}"]
+            if is_dir:
+                cmd += ["--directory"]
+            elif mode == "nup":
+                cmd += ["--file-filter=Switch 2 NUP (*.nup)|*.nup", "--file-filter=All files|*"]
+            elif mode == "mod_zip":
+                cmd += ["--file-filter=ZIP (*.zip)|*.zip", "--file-filter=All files|*"]
+            elif mode == "image":
+                cmd += ["--file-filter=Images|*.png *.jpg *.jpeg *.webp *.PNG *.JPG *.JPEG *.WEBP", "--file-filter=All files|*"]
+            elif mode == "save_file":
+                cmd += ["--file-filter=Save / Backup (*.zip *.sav)|*.zip *.sav", "--file-filter=All files|*"]
+            candidates.append((tool, cmd))
+        elif tool == "kdialog":
+            if mode == "nup":
+                cmd = [exe, "--title", title, "--getopenfilename", start, "*.nup|Switch 2 NUP (*.nup)"]
+            elif mode == "mod_zip":
+                cmd = [exe, "--title", title, "--getopenfilename", start, "*.zip|ZIP (*.zip)"]
+            elif mode == "image":
+                cmd = [exe, "--title", title, "--getopenfilename", start, "*.png *.jpg *.jpeg *.webp|Images"]
+            elif mode == "save_file":
+                cmd = [exe, "--title", title, "--getopenfilename", start, "*.zip *.sav|Save / Backup"]
+            else:
+                cmd = [exe, "--title", title, "--getexistingdirectory", start]
+            candidates.append((tool, cmd))
+
+    host_env = _clean_host_env()
+    for tool, cmd in candidates:
+        try:
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=host_env)
+            if res.returncode == 0:
+                p = res.stdout.strip()
+                if p:
+                    return {"ok": True, "path": p}
+                return {"ok": False, "cancelled": True}
+            # returncode 1 (or 252 for yad) with empty stderr typically means user clicked Cancel
+            err_txt = (res.stderr or "").strip()
+            if res.returncode in (1, 252) and ("cannot open display" not in err_txt.lower() and "gtk-warning" not in err_txt.lower() and "symbol lookup error" not in err_txt.lower() and "error while loading shared libraries" not in err_txt.lower()):
+                return {"ok": False, "cancelled": True}
+        except Exception:
+            continue
+
+    # No working native dialog found -> trigger built-in web UI file/folder picker
+    return {"ok": False, "fallback": True, "start": start, "mode": mode}
+
+
+def list_fs_entries(path="", mode="install_dir", show_hidden=False):
+    """List directory contents for the built-in cross-distro web file/folder picker."""
+    is_dir_mode = mode not in ("nup", "mod_zip", "image", "save_file")
+    ext_map = {
+        "nup": {".nup"},
+        "mod_zip": {".zip"},
+        "image": {".png", ".jpg", ".jpeg", ".webp"},
+        "save_file": {".zip", ".sav"},
+    }
+    allowed_exts = ext_map.get(mode)
+
+    target = Path(path).expanduser() if path else Path.home()
+    if target.is_file():
+        target = target.parent
+    while not target.exists() and target != target.parent:
+        target = target.parent
+    if not target.exists() or not target.is_dir():
+        target = Path.home()
     try:
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
-        if res.returncode == 0:
-            p = res.stdout.strip()
-            return {"ok": True, "path": p}
-        return {"ok": False, "cancelled": True}
+        target = target.resolve()
+    except Exception:
+        pass
+
+    parent = str(target.parent) if target.parent != target else ""
+
+    # Quick places (Home, common XDG folders, mounted external drives)
+    places = []
+    seen = set()
+    def _add_place(label, p):
+        try:
+            pp = Path(p)
+            if pp.is_dir():
+                sp = str(pp)
+                if sp not in seen:
+                    seen.add(sp)
+                    places.append({"label": label, "path": sp})
+        except Exception:
+            pass
+
+    home = Path.home()
+    _add_place("Home", home)
+    for sub in ("Desktop", "Escritorio", "Downloads", "Descargas", "Documents", "Documentos", "Games", "Juegos"):
+        _add_place(sub, home / sub)
+    if os.name != "nt":
+        user = os.environ.get("USER") or os.environ.get("LOGNAME") or ""
+        for mount_base in (Path("/run/media") / user if user else None, Path("/media") / user if user else None, Path("/media"), Path("/mnt")):
+            if mount_base and mount_base.is_dir():
+                try:
+                    for child in sorted(mount_base.iterdir()):
+                        if child.is_dir():
+                            _add_place(child.name, child)
+                except Exception:
+                    pass
+        _add_place("/", Path("/"))
+    else:
+        for ch in "CDEFGHIJKLMNOPQRSTUVWXYZ":
+            drv = Path(f"{ch}:/")
+            if drv.exists():
+                _add_place(f"{ch}:", drv)
+
+    dirs = []
+    files = []
+    try:
+        for entry in os.scandir(target):
+            name = entry.name
+            if not show_hidden and name.startswith("."):
+                continue
+            try:
+                is_d = entry.is_dir(follow_symlinks=True)
+            except OSError:
+                continue
+            if is_d:
+                dirs.append({"name": name, "path": str(Path(target) / name), "is_dir": True, "size": 0})
+            elif not is_dir_mode:
+                ext = Path(name).suffix.lower()
+                if allowed_exts is None or ext in allowed_exts:
+                    try:
+                        sz = entry.stat(follow_symlinks=True).st_size
+                    except OSError:
+                        sz = 0
+                    files.append({"name": name, "path": str(Path(target) / name), "is_dir": False, "size": sz})
+    except PermissionError:
+        return {"ok": False, "error": "Permission denied.", "path": str(target), "parent": parent, "places": places, "entries": []}
     except Exception as e:
-        return {"ok": False, "error": str(e)}
+        return {"ok": False, "error": str(e), "path": str(target), "parent": parent, "places": places, "entries": []}
+
+    dirs.sort(key=lambda x: x["name"].lower())
+    files.sort(key=lambda x: x["name"].lower())
+    return {
+        "ok": True,
+        "path": str(target),
+        "parent": parent,
+        "is_dir_mode": is_dir_mode,
+        "places": places,
+        "entries": dirs + files,
+    }
 
 
 # ---- INI quick settings helpers -------------------------------------------------------------------------
@@ -1896,6 +2050,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         body = self._read_json()
         if p == "/api/pick":
             return self._send_json(pick_path(body.get("mode", "nup"), body.get("initial", "")))
+        if p == "/api/fs/list":
+            return self._send_json(list_fs_entries(body.get("path", ""), body.get("mode", "install_dir"), bool(body.get("show_hidden", False))))
         if p == "/api/install":
             ok, msg = JOB.start(
                 body.get("source", ""),
