@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // AMD FSR 3.1 (temporal.h):
-//   - Windows (_WIN32): loaded at run time through FidelityFX API DLLs.
-//   - Linux (!_WIN32): native Vulkan 1.2 compute implementation using embedded FidelityFX FSR 3.1 SPIR-V shaders (zero external DLLs/SOs).
-#ifndef _WIN32
+//   - Windows (_WIN32): loads FidelityFX API DLLs if present in upscalers\fsr3\, otherwise falls back automatically
+//     to the embedded native Vulkan 1.2 compute FSR 3.1 implementation (zero external DLLs required).
+//   - Linux (!_WIN32): native Vulkan 1.2 compute implementation using embedded FidelityFX FSR 3.1 SPIR-V shaders.
 
 #include <volk.h>
 
@@ -24,7 +24,7 @@
 #include "nxrt/log.h"
 
 namespace nxrt::extras {
-namespace {
+namespace fsr3_native {
 
 constexpr const char* kTag = "fsr3";
 
@@ -801,39 +801,41 @@ private:
     std::vector<gfx::Image*> all_images_;
 };
 
-}  // namespace
+}  // namespace fsr3_native
 
+#ifndef _WIN32
 void set_ffx_version_live(const char* version) {
     if (version && *version) {
-        std::lock_guard<std::mutex> lk(g_ver_mu);
-        g_active_version = std::string("FSR ") + version + " (Native Vulkan)";
+        std::lock_guard<std::mutex> lk(fsr3_native::g_ver_mu);
+        fsr3_native::g_active_version = std::string("FSR ") + version + " (Native Vulkan)";
     }
 }
 
 std::string temporal_ffx_active_version() {
-    std::lock_guard<std::mutex> lk(g_ver_mu);
-    return g_active_version;
+    std::lock_guard<std::mutex> lk(fsr3_native::g_ver_mu);
+    return fsr3_native::g_active_version;
 }
 
 bool temporal_ffx_available() { return true; }
 
 TemporalBackend* temporal_ffx(void* gfx_device) {
     static std::mutex mu;
-    static FfxNativeVulkan* inst = nullptr;
+    static fsr3_native::FfxNativeVulkan* inst = nullptr;
     static bool tried = false;
     std::lock_guard<std::mutex> lk(mu);
     if (!tried && gfx_device) {
         tried = true;
-        auto* f = new FfxNativeVulkan();
+        auto* f = new fsr3_native::FfxNativeVulkan();
         if (f->init(*static_cast<gfx::Device*>(gfx_device))) inst = f;
         else delete f;
     }
     return inst;
 }
+#endif  // !_WIN32
 
 }  // namespace nxrt::extras
 
-#else   // _WIN32
+#ifdef _WIN32
 // AMD FSR 3.1 through the FidelityFX API (temporal.h). The Vulkan DLLs are loaded at run time: the FSR SDK v2.4.0 pair
 // amd_fidelityfx_loader_vk.dll + amd_fidelityfx_upscaler_vk.dll (MIT, signed), or the v1.1.4 amd_fidelityfx_vk.dll; [upscale] fsr_dll names
 // one explicitly, otherwise upscalers\fsr3\ (the release package) or the executable's folder is searched. The upscaler version is the newest the DLL offers for this GPU (FSR 3.1.x; FSR 4 where AMD supports it).
@@ -1495,16 +1497,35 @@ std::string temporal_ffx_active_version() {
     return g_active_version;
 }
 
-bool temporal_ffx_available() { return !find_dll().empty(); }
+bool temporal_ffx_available() { return true; }
 
 TemporalBackend* temporal_ffx(void* gfx_device) {
-    static Ffx* inst = nullptr;
+    static std::mutex mu;
+    static TemporalBackend* inst = nullptr;
     static bool tried = false;
+    std::lock_guard<std::mutex> lk(mu);
     if (!tried && gfx_device) {
         tried = true;
-        auto* f = new Ffx();
-        if (f->load(*static_cast<gfx::Device*>(gfx_device))) inst = f;
-        else delete f;
+        auto& dev = *static_cast<gfx::Device*>(gfx_device);
+        if (!find_dll().empty()) {
+            auto* f = new Ffx();
+            if (f->load(dev)) {
+                inst = f;
+                return inst;
+            }
+            delete f;
+        }
+        auto* nv = new fsr3_native::FfxNativeVulkan();
+        if (nv->init(dev)) {
+            {
+                std::lock_guard<std::mutex> lk2(g_ver_mu);
+                g_active_version = "FSR 3.1 (Native Vulkan)";
+            }
+            NXLOG_I(kTag, "FidelityFX DLL not present: using built-in Vulkan 1.2 compute FSR 3.1");
+            inst = nv;
+        } else {
+            delete nv;
+        }
     }
     return inst;
 }

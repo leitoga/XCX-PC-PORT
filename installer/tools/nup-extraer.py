@@ -2,7 +2,7 @@
 """Lista o extrae un .nup (formato documentado en Longshot nx2/nup.py).
 
     nup-extraer.py <archivo.nup>                         lista títulos y estadísticas
-    nup-extraer.py <archivo.nup> --out <dir> [--only exefs|romfs] [--title N]
+    nup-extraer.py <archivo.nup> --out <dir> [--only exefs|romfs] [--title N] [--dlc]
 
 Los archivos guardados comprimidos (códec 1, o un frame zstd cuyo tamaño declarado es el del archivo y que no es un
 .zs propio del juego) se descomprimen usando la librería Python `zstandard` (sin dependencias externas en Windows/Linux)
@@ -226,40 +226,109 @@ class Nup:
         os.replace(tmp, dst)
 
 
-def main():
-    ap = argparse.ArgumentParser()
-    ap.add_argument("nup")
-    ap.add_argument("--out")
-    ap.add_argument("--only", choices=("exefs", "romfs"))
-    ap.add_argument("--title", type=int)
-    a = ap.parse_args()
-    n = Nup(a.nup)
-    for i, t in enumerate(n.titles):
-        print("título %d: id %016X versión %d" % (i, t["id"], t["version"]))
-    ti = a.title if a.title is not None else max(range(len(n.titles)), key=lambda i: n.titles[i]["version"])
-    t = n.titles[ti]
+def extract_title(n, t, out, only=None, label=""):
     for part in ("exefs", "romfs"):
-        if a.only and part != a.only or t[part] == 0xffffffff:
+        if only and part != only or t[part] == 0xffffffff:
             continue
         files = list(n.walk(t[part]))
         total = sum(r[2] for _, r in files)
         codec1 = sum(1 for _, r in files if r[5] == 1)
-        print("%s: %d archivos, %.1f GB, %d con códec 1" % (part, len(files), total / 1e9, codec1), flush=True)
-        if part == "exefs" and not a.out:
+        print("%s%s: %d archivos, %.1f GB, %d con códec 1" % (label, part, len(files), total / 1e9, codec1), flush=True)
+        if part == "exefs" and not out:
             for rel, r in files:
                 print("   %-12s %10d bytes  códec %d" % (rel, r[2], r[5]))
-        if not a.out:
+        if not out:
             continue
         done = 0
         for rel, r in files:
-            dst = os.path.join(a.out, part, *rel.split("/"))
+            dst = os.path.join(out, part, *rel.split("/"))
             if os.path.exists(dst) and os.path.getsize(dst) == r[2]:
                 done += r[2]
                 continue
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             n.copy(r, rel, dst)
             done += r[2]
-            print("  %s %.1f/%.1f GB  %s" % (part, done / 1e9, total / 1e9, rel), flush=True)
+            print("  %s%s %.1f/%.1f GB  %s" % (label, part, done / 1e9, total / 1e9, rel), flush=True)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("nup")
+    ap.add_argument("--out")
+    ap.add_argument("--only", choices=("exefs", "romfs"))
+    ap.add_argument("--title", type=int)
+    ap.add_argument("--dlc", action="store_true",
+                    help="además extrae cada contenido adicional (título sin exefs) a <out>/dlc/<id>/romfs")
+    a = ap.parse_args()
+    n = Nup(a.nup)
+    for i, t in enumerate(n.titles):
+        print("título %d: id %016X versión %d" % (i, t["id"], t["version"]), flush=True)
+
+    if a.title is not None:
+        extract_title(n, n.titles[a.title], a.out, a.only)
+        return
+
+    prog_titles = [t for t in n.titles if t["exefs"] != 0xffffffff]
+    dlc_titles = [t for t in n.titles if t["exefs"] == 0xffffffff and t["romfs"] != 0xffffffff]
+    if not prog_titles:
+        prog_titles = list(n.titles)
+        dlc_titles = []
+
+    # 1. Extract ExeFS from the highest-version / richest Switch 2 program title (e.g. 8 modules incl. subsdk1..3)
+    if not a.only or a.only == "exefs":
+        best_exefs = max(
+            prog_titles,
+            key=lambda t: (t["version"], len(list(n.walk(t["exefs"]))), t["id"]),
+        )
+        print("Extrayendo exefs desde título %016X..." % best_exefs["id"], flush=True)
+        extract_title(n, best_exefs, a.out, "exefs")
+
+    if a.only == "exefs":
+        return
+
+    # 2. Extract RomFS (+ optional DLC / Switch 2 Upgrade Packs)
+    prog_with_romfs = [t for t in prog_titles if t["romfs"] != 0xffffffff]
+    data_t = None
+    if prog_with_romfs:
+        # Base + Update titles carry RomFS (XC1, XC2, XCX): extract in ascending (version, id) order
+        for t in sorted(prog_with_romfs, key=lambda t: (t["version"], t["id"])):
+            extract_title(n, t, a.out, "romfs")
+    elif dlc_titles:
+        # Switch 2 Edition where game RomFS ships inside an add-on data title (XC3): largest DLC title is main RomFS
+        data_t = max(dlc_titles, key=lambda d: sum(r[2] for _, r in n.walk(d["romfs"])))
+        print("RomFS del juego en el título %016X" % data_t["id"], flush=True)
+        if a.out and a.dlc:
+            sub = os.path.join("dlc", "%016x" % data_t["id"])
+            extract_title(n, data_t, os.path.join(a.out, sub), "romfs")
+            link = os.path.join(a.out, "romfs")
+            if not os.path.lexists(link):
+                linked = False
+                if os.name == "nt":
+                    abs_tgt = os.path.abspath(os.path.join(a.out, sub, "romfs"))
+                    rc = subprocess.run(
+                        ["cmd", "/c", "mklink", "/J", os.path.abspath(link), abs_tgt],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=_WIN_NO_WINDOW,
+                    ).returncode
+                    linked = (rc == 0)
+                if not linked:
+                    try:
+                        os.symlink(os.path.join(sub, "romfs"), link)
+                        linked = True
+                    except OSError:
+                        pass
+                if not linked:
+                    extract_title(n, data_t, a.out, "romfs")
+        else:
+            extract_title(n, data_t, a.out, "romfs")
+
+    if a.dlc and a.out:
+        for d in dlc_titles:
+            if d is data_t:
+                continue
+            extract_title(n, d, os.path.join(a.out, "dlc", "%016x" % d["id"]), "romfs",
+                          label="dlc %016X " % d["id"])
 
 
 if __name__ == "__main__":

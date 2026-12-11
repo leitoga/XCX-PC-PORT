@@ -86,8 +86,8 @@ const I18N = {
       desc_source_path: ["Archivo .nup o carpeta", "Seleccioná tu copia dumpeada de Xenoblade Chronicles X: Definitive Edition (Switch 2 Edition Ver. 2.0.0)."],
       desc_dest_path: ["Carpeta de instalación", "Carpeta grabable donde se extraerá el dump, se compilará el binario nativo xcx_boot y se guardarán los shaders y partidas."],
       desc_force: ["Recompilación completa", "Por defecto el instalador reutiliza pasos ya completados en xcx-install.json. Activá esto para rehacer todo desde cero."],
-      desc_mod_lin: ["Versión Ultra Censurada", "Muchas prendas femeninas tienen una versión que solo usa Lin. Con esto, todas las chicas usan la versión ultra censurada. El mod se genera desde tu propio dump al terminar la instalación; se puede desactivar o quitar en la pestaña Mods."],
-      desc_mod_normal: ["Versión Sin Censura", "Lin y el resto vuelven a usar la versión sin censura de esas prendas. Se genera desde tu propio dump y es excluyente con la Versión Ultra Censurada."],
+      desc_mod_lin: ["Versión Ultra Censurada", "Muchas prendas femeninas tienen una versión que solo usa Lin. Con esto, todas las chicas usan la versión ultra censurada. Podés instalar ambos mods juntos y alternar entre ellos (o ninguno) en la pestaña Mods."],
+      desc_mod_normal: ["Versión Sin Censura", "Lin y el resto vuelven a usar la versión sin censura de esas prendas. Podés instalar ambos mods juntos y alternar entre ellos (o ninguno) en la pestaña Mods; en juego no pueden estar activos a la vez."],
       desc_step_extract: ["Paso 1 · Extracción", "Extrae los módulos ejecutables (main, sdk, subsdk0, rtld) y el RomFS de 15.6 GB desde tu dump."],
       desc_step_lift: ["Paso 2 · Levantado ARM64", "Traduce los binarios de Switch 2 a C++ nativo e inyecta automáticamente el hook de personalización del avatar."],
       desc_step_compile: ["Paso 3 · Compilación y Enlace", "Compila en paralelo usando todos los núcleos de tu CPU y enlaza xcx_boot con el runtime Vulkan + NVIDIA NGX DLSS 4."],
@@ -197,8 +197,8 @@ const I18N = {
       desc_source_path: ["Dump file / folder", "Select your dumped copy of Xenoblade Chronicles X: Definitive Edition (Switch 2 Edition Ver. 2.0.0)."],
       desc_dest_path: ["Install folder", "Writable directory where the dump will be extracted, xcx_boot compiled, and shaders/saves stored."],
       desc_force: ["Force full rebuild", "By default completed steps in xcx-install.json are reused. Enable this to rebuild from scratch."],
-      desc_mod_lin: ["Ultra Censored Version", "Many female gear pieces have a version only Lin wears. With this, every character wears the ultra-censored version. The mod is built from your own dump when the install finishes; disable or remove it in the Mods tab."],
-      desc_mod_normal: ["Uncensored Version", "Lin and everyone else use the uncensored version of those gear pieces again. Built from your own dump; mutually exclusive with the Ultra Censored Version."],
+      desc_mod_lin: ["Ultra Censored Version", "Many female gear pieces have a version only Lin wears. With this, every character wears the ultra-censored version. You can install both mods together and switch between them (or neither) anytime in the Mods tab."],
+      desc_mod_normal: ["Uncensored Version", "Lin and everyone else use the uncensored version of those gear pieces again. You can install both mods together and switch between them (or neither) in the Mods tab; only one can be active in-game at a time."],
       desc_step_extract: ["Step 1 · Extraction", "Extracts Switch 2 executables (main, sdk, subsdk0, rtld) and the 15.6 GB RomFS from your dump."],
       desc_step_lift: ["Step 2 · ARM64 Lifting", "Lifts Switch 2 binaries to native C++ and injects the live Avatar Bust Size hook."],
       desc_step_compile: ["Step 3 · Compile & Link", "Compiles lifted modules across all CPU threads and links xcx_boot with Vulkan + NVIDIA NGX DLSS 4."],
@@ -359,22 +359,8 @@ function wireToggle(id, onChange) {
   });
 }
 wireToggle("toggle-force", v => { forceRebuild = v; });
-wireToggle("toggle-mod-lin", v => {
-  installModLin = v;
-  if (v) {
-    installModNormal = false;
-    const o = document.getElementById("toggle-mod-normal");
-    if (o) { o.classList.remove("on"); o.setAttribute("aria-pressed", "false"); }
-  }
-});
-wireToggle("toggle-mod-normal", v => {
-  installModNormal = v;
-  if (v) {
-    installModLin = false;
-    const o = document.getElementById("toggle-mod-lin");
-    if (o) { o.classList.remove("on"); o.setAttribute("aria-pressed", "false"); }
-  }
-});
+wireToggle("toggle-mod-lin", v => { installModLin = v; });
+wireToggle("toggle-mod-normal", v => { installModNormal = v; });
 wireToggle("toggle-vsync", v => { currentSettings.vsync = v; });
 wireToggle("toggle-fps", v => { currentSettings.fps_show = v; });
 
@@ -421,11 +407,34 @@ document.getElementById("btn-apply-upd").addEventListener("click", async () => {
   await api("/api/update/apply", "POST");
 });
 
+
+async function launchGameAndClose() {
+  const tip = document.getElementById("ftr-tip");
+  tip.textContent = (lang === "es") ? "Lanzando Xenoblade Chronicles X..." : "Launching Xenoblade Chronicles X...";
+  try {
+    const res = await api("/api/launch", "POST");
+    if (!res.ok) {
+      tip.textContent = res.error || "Error";
+      return;
+    }
+    if (window.__IS_WINDOWS) {
+      setTimeout(() => { api("/api/shutdown", "POST").catch(() => {}); window.close(); }, 600);
+    }
+  } catch (e) {
+    tip.textContent = String(e);
+  }
+}
+
 // Shortcut button
 document.getElementById("btn-shortcut").addEventListener("click", async () => {
   const res = await api("/api/shortcut", "POST");
   if (res.ok) {
-    document.getElementById("ftr-tip").textContent = `Shortcut created: ${res.path}`;
+    const extra = res.start_menu_path ? ` + ${res.start_menu_path}` : "";
+    document.getElementById("ftr-tip").textContent = (lang === "es")
+      ? `Acceso directo creado: ${res.path}${extra}`
+      : `Shortcut created: ${res.path}${extra}`;
+  } else if (res.error) {
+    document.getElementById("ftr-tip").textContent = res.error;
   }
 });
 
@@ -475,8 +484,7 @@ document.getElementById("btn-primary").addEventListener("click", async () => {
     await api("/api/settings", "POST", currentSettings);
     document.getElementById("ftr-tip").textContent = (lang === "es") ? "Ajustes guardados en controls.ini y nxrt.ini." : "Settings saved to controls.ini & nxrt.ini.";
   } else if (activeTab === "play") {
-    await api("/api/launch", "POST");
-    document.getElementById("ftr-tip").textContent = (lang === "es") ? "Lanzando Xenoblade Chronicles X..." : "Launching Xenoblade Chronicles X...";
+    await launchGameAndClose();
   } else {
     const src = document.getElementById("input-source").value.trim();
     const dst = document.getElementById("input-dest").value.trim();
@@ -491,8 +499,7 @@ document.getElementById("btn-primary").addEventListener("click", async () => {
 });
 
 document.getElementById("btn-secondary").addEventListener("click", async () => {
-  await api("/api/launch", "POST");
-  document.getElementById("ftr-tip").textContent = (lang === "es") ? "Lanzando Xenoblade Chronicles X..." : "Launching Xenoblade Chronicles X...";
+  await launchGameAndClose();
 });
 
 document.getElementById("btn-cancel").addEventListener("click", () => api("/api/cancel", "POST"));
