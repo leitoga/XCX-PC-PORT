@@ -64,6 +64,20 @@ def main():
         }
         lift_module(spec, str(out_dir), jobs=jobs, bucket=0x40000)
 
+    # Always inject Avatar & Party bust + glutes hooks into lifted main/c_000c.cpp & c_000d.cpp
+    try:
+        inst_dir = str(ROOT / "installer")
+        if inst_dir not in sys.path:
+            sys.path.insert(0, inst_dir)
+        import backend as _xcx_be
+        _xcx_be.PORT_ROOT = ROOT
+        ok_p, msg_p = _xcx_be.patch_lifted_avatar_bust()
+        print(f"Hooks: {msg_p}", flush=True)
+        if not ok_p:
+            print(f"WARNING: {msg_p}", file=sys.stderr, flush=True)
+    except Exception as _e:
+        print(f"WARNING: could not auto-apply bust/glutes hook: {_e}", file=sys.stderr, flush=True)
+
     print("LIFT_OK", flush=True)
     return 0
 
