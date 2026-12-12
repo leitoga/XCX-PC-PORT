@@ -24,7 +24,7 @@ import managers as MGR
 
 IS_XC2 = False
 
-APP_VERSION = "1.0.6"
+APP_VERSION = "1.0.7"
 GITHUB_REPO = "leitoga/XCX-PC-PORT"
 GITHUB_LATEST_API = f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest"
 
@@ -232,6 +232,43 @@ def _detect_gpu_info():
         recommended = "fsr3"
     return gpu_name, gpu_vendor, vram_mb, recommended
 
+
+_IGPU_NAME_HINTS = (
+    "radeon(tm) graphics", "radeon graphics", "vega 3", "vega 6", "vega 7", "vega 8", "vega 10", "vega 11",
+    "cezanne", "renoir", "lucienne", "barcelo", "rembrandt", "phoenix", "raven", "picasso", "van gogh",
+    "hawk point", "strix", "radeon 610m", "radeon 660m", "radeon 680m", "radeon 760m", "radeon 780m", "radeon 890m",
+    "uhd graphics", "iris", "hd graphics", "intel(r) graphics", "meteor lake", "lunar lake",
+)
+
+
+def _detect_igpu(gpu_name, gpu_vendor, vram_mb):
+    """True only when the GPU the game will use is an integrated GPU / APU (shares system RAM). Never raises."""
+    try:
+        if gpu_vendor == "nvidia":
+            return False
+        if os.name != "nt":
+            try:
+                vout = subprocess.check_output(["vulkaninfo", "--summary"], stderr=subprocess.DEVNULL, text=True, timeout=4)
+                types = [ln.split("=", 1)[1].strip() for ln in vout.splitlines() if ln.strip().startswith("deviceType")]
+                if types:
+                    if any("DISCRETE_GPU" in t for t in types):
+                        return False
+                    if any("INTEGRATED_GPU" in t for t in types):
+                        return True
+            except Exception:
+                pass
+        low = str(gpu_name or "").lower()
+        if any(k in low for k in (" rx ", "rx 4", "rx 5", "rx 6", "rx 7", "rx 9", "radeon pro", "arc a", "arc b", "geforce", "rtx", "gtx")):
+            return False
+        if any(k in low for k in _IGPU_NAME_HINTS):
+            return True
+        if gpu_vendor in ("amd", "intel") and 0 < int(vram_mb or 0) <= 2048:
+            return True
+    except Exception:
+        pass
+    return False
+
+
 def _detect_hardware_once():
     global _HW_CACHE
     if _HW_CACHE is not None:
@@ -276,6 +313,7 @@ def _detect_hardware_once():
         "gpu_vendor": gpu_vendor,
         "vram_mb": vram_mb,
         "recommended_upscaler": recommended,
+        "is_igpu": _detect_igpu(gpu_name, gpu_vendor, vram_mb),
     }
     return _HW_CACHE
 
@@ -323,6 +361,7 @@ def detect_system():
         "gpu_vendor": hw["gpu_vendor"],
         "vram_mb": hw["vram_mb"],
         "recommended_upscaler": hw["recommended_upscaler"],
+        "is_igpu": bool(hw.get("is_igpu")),
         "tools": tools,
         "win_toolchain": win_tc,
     }
@@ -1437,6 +1476,40 @@ class InstallJob:
             update_ini_keys(PORT_ROOT / "run" / "nxrt.ini", nxrt_updates)
             update_ini_keys(PORT_ROOT / "run" / "controls.ini", {"upscale": {"mode": up_mode}})
             self.log(f"Configured upscaler: {normalize_upscaler(upscaler)}")
+            # Performance profile (additive): "auto" applies the APU profile ONLY on an integrated GPU, once per install
+            # (marker [perf] profile in nxrt.ini); "apu" forces it; "dedicated" writes nothing. Dedicated GPUs keep the shipped defaults.
+            try:
+                _perf_req = str(getattr(self, "perf_profile", "auto") or "auto").strip().lower()
+                _nx_ini = PORT_ROOT / "run" / "nxrt.ini"
+                _ct_ini = PORT_ROOT / "run" / "controls.ini"
+                _nx_now = read_ini_kv(_nx_ini)
+                _hw_p = _detect_hardware_once()
+                _apply_apu = _perf_req == "apu" or (
+                    _perf_req == "auto" and _hw_p.get("is_igpu") and not _nx_now.get("perf", {}).get("profile")
+                )
+                if _apply_apu:
+                    _ct_now = read_ini_kv(_ct_ini)
+                    _nx_apu = {"am": {"resolution": "1920x1080"}, "perf": {"profile": "apu"}}
+                    _ct_apu = {}
+                    if normalize_upscaler(upscaler or "auto") == "auto":
+                        _nx_apu["upscale"] = {"mode": "fsr3", "quality": "balanced"}
+                        _nx_apu["dlss"] = {"upscaler": "fsr3", "quality": "balanced"}
+                        _ct_apu["upscale"] = {"mode": "fsr3", "quality": "balanced"}
+                    _disp = {}
+                    if "anisotropy" in _ct_now.get("display", {}):
+                        _disp["anisotropy"] = "4"
+                    if "astc_quality" in _ct_now.get("display", {}):
+                        _disp["astc_quality"] = "fast"
+                    if _disp:
+                        _ct_apu["display"] = _disp
+                    update_ini_keys(_nx_ini, _nx_apu)
+                    if _ct_apu:
+                        update_ini_keys(_ct_ini, _ct_apu)
+                    self.log("Performance profile: APU / integrated GPU (1080p + FSR 3.1 Balanced, anisotropy 4, ASTC fast). Change anytime in Settings.")
+                elif _perf_req == "dedicated":
+                    self.log("Performance profile: dedicated GPU (shipped defaults kept).")
+            except Exception as _perf_err:
+                self.log(f"Performance profile skipped: {_perf_err}")
             if os.name == "nt":
                 # Windows NVIDIA Vulkan requires whole-pool import (chunk_mb=0, granule_mb=32) to prevent VK_ERROR_DEVICE_LOST;
                 # compile_priority=idle + present_mode=mailbox prevent background shader workers and FIFO VSync stalls.
@@ -2053,6 +2126,7 @@ class Handler(http.server.SimpleHTTPRequestHandler):
         if p == "/api/fs/list":
             return self._send_json(list_fs_entries(body.get("path", ""), body.get("mode", "install_dir"), bool(body.get("show_hidden", False))))
         if p == "/api/install":
+            JOB.perf_profile = str(body.get("perf_profile", "auto") or "auto").strip().lower()
             ok, msg = JOB.start(
                 body.get("source", ""),
                 body.get("mode", "nup"),

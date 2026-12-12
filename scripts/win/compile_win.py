@@ -89,6 +89,26 @@ def main():
     env_jobs = os.environ.get("JOBS", "").strip()
     if env_jobs.isdigit() and int(env_jobs) > 0:
         jobs = int(env_jobs)
+    if not (env_jobs.isdigit() and int(env_jobs) > 0):
+        # Low-RAM guard (e.g. 16 GB APU systems): cap parallel clang-cl jobs so the build never runs out of memory.
+        try:
+            class _MS(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            _st = _MS()
+            _st.dwLength = ctypes.sizeof(_MS)
+            if os.name == "nt" and ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(_st)):
+                _memg = int(_st.ullTotalPhys / (1024 ** 3))
+                if 0 < _memg < 20:
+                    _cap = max(2, _memg * 2 // 5)
+                    if jobs > _cap:
+                        print(f"RAM {_memg} GB: limiting parallel jobs {jobs} -> {_cap}", flush=True)
+                        jobs = _cap
+        except Exception:
+            pass
 
     stop_event = threading.Event()
     print_lock = threading.Lock()

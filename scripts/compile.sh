@@ -7,6 +7,14 @@ export INC
 if [ -z "${CXXC:-}" ]; then command -v ccache >/dev/null 2>&1 && CXXC="ccache clang++" || CXXC="clang++"; fi
 export CXXC
 J=${JOBS:-$(( $(nproc) - 1 ))}
+# Low-RAM guard (e.g. 16 GB APU systems): cap parallel jobs so the build never runs out of memory. Only when JOBS is unset and RAM < 20 GB.
+if [ -z "${JOBS:-}" ]; then
+  _MEMG=$(awk '/^MemTotal:/{print int($2/1048576)}' /proc/meminfo 2>/dev/null || echo 0)
+  if [ "${_MEMG:-0}" -gt 0 ] && [ "${_MEMG:-0}" -lt 20 ]; then
+    _CAP=$(( _MEMG * 2 / 5 )); [ "$_CAP" -lt 2 ] && _CAP=2
+    [ "$J" -gt "$_CAP" ] && { echo "RAM ${_MEMG} GB: limiting parallel jobs $J -> $_CAP"; J=$_CAP; }
+  fi
+fi
 MODULES=${MODULES:-"main sdk subsdk0 rtld"}
 mkdir -p build/obj build/lib
 ARCHF=""

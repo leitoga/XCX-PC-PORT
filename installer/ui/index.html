@@ -133,6 +133,15 @@
             </select>
           </div>
 
+          <div class="opt-row" data-desc="desc_perf">
+            <div class="opt-label" data-i18n="perf_lbl">Performance profile</div>
+            <select class="pill-select" id="sel-perf-profile">
+              <option value="auto">Auto (detect GPU)</option>
+              <option value="dedicated">Dedicated GPU (4K)</option>
+              <option value="apu">APU / Integrated (1080p + FSR)</option>
+            </select>
+          </div>
+
           <div class="opt-row" data-desc="desc_force">
             <div class="opt-label" data-i18n="force_rebuild">Force full rebuild (ignore cache)</div>
             <button class="toggle-switch" id="toggle-force" aria-pressed="false"><span class="knob"></span></button>
